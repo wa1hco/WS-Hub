@@ -393,7 +393,8 @@ class ClusterService:
                operations, classify, grid_for=None, rover_for=None,
                spotter_grid=None, entity_latlon=None, live_calls=None,
                live_grid: str | None = None, decodes=None,
-               skim_decodes=None, skim: dict | None = None) -> dict:
+               skim_decodes=None, skim: dict | None = None,
+               grid_check=None, grid_seen=None) -> dict:
         with self._lock:
             settings = dict(self._settings)
             self._book.prune(now, DEFAULT_TTL_S)
@@ -463,6 +464,7 @@ class ClusterService:
             groups = with_psk(
                 groups, psk_snap["reports"], home_grid=home, now=now,
                 window_s=min(float(DEFAULT_TTL_S), self._openings.window_s),
+                grid_seen=grid_seen,
             )
         rows, drops = ([], {"spot_count": 0})
         cluster_on = bool(settings.get("enabled"))
@@ -482,6 +484,7 @@ class ClusterService:
                 qsy_cost=settings.get("qsy_cost", 8),
                 allowed_modes=modes,
                 entity_latlon=entity_latlon,
+                grid_check=grid_check,
                 opening_for=opening_for if settings.get("psk_rank") else None,
                 show_cluster=cluster_on and bool(settings.get("show_cluster", True)),
                 show_skim=bool(settings.get("show_skim", True)),

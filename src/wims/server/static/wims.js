@@ -2062,6 +2062,16 @@ function rosCalling(c) {
   }
   return esc(t || "-");
 }
+// Grid plausibility mark (engine/gridcheck.py). bad = impossible for the call
+// (red), warn = disagrees with the log / CALL3.TXT / earlier hearings (yellow),
+// info = a rover changing squares (plain hover), unverified = nothing on file
+// (faint dashed underline). It only marks: the row and the click stay as is.
+const GRID_MARK = {
+  bad:        {cls: "grid-bad",        glyph: " \u26A0"},
+  warn:       {cls: "grid-warn",       glyph: " \u26A0"},
+  info:       {cls: "grid-info",       glyph: ""},
+  unverified: {cls: "grid-unverified", glyph: ""},
+};
 function rosGrid(c) {
   // A square from an earlier decode keeps a hover (band and time). A fixed
   // station, and a rover square heard in this QSO, are shown as the grid.
@@ -2070,6 +2080,13 @@ function rosGrid(c) {
   const title = tip ? ` title="${escAttr(tip)}"` : "";
   if (c.grid_stale) return `<span class="grid-stale"${title}>-</span>`;
   if (!c.grid) return "-";
+  const gc = c.grid_check;
+  const mark = gc && gc.level ? GRID_MARK[gc.level] : null;
+  if (mark) {
+    const hover = [gc.tip || "", tip].filter(Boolean).join("\n");
+    const assumed = c.grid_assumed ? ' <span class="grid-assumed">grid assumed</span>' : "";
+    return `<span class="grid-check ${mark.cls}" title="${escAttr(hover)}">${esc(c.grid)}${mark.glyph}</span>${assumed}`;
+  }
   if (c.grid_assumed) {
     const hover = /grid assumed/i.test(tip) ? tip : ("Grid assumed. " + tip).trim();
     return `<span class="grid-remembered grid-assumed-cell" title="${escAttr(hover)}">${esc(c.grid)} <span class="grid-assumed">grid assumed</span></span>`;

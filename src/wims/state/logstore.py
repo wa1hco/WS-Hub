@@ -298,5 +298,32 @@ class LogStore:
             "SELECT DISTINCT grid FROM qsos WHERE band=? AND grid IS NOT NULL",
             (band,))}
 
+    def grid_history(self) -> dict[str, dict[str, int]]:
+        """``call -> {4-char grid: times logged}`` for the grid plausibility check.
+
+        Every contact counts, whatever the count-since window says: what a
+        station sent last year is still what it sent. A grid WS Hub filled
+        into a blank log line from memory (``grid_source`` ``remembered``) is
+        not something the station sent to the operator, so it is left out.
+        Rebuilt only when the log changes. Read only.
+        """
+        gen = self.generation()
+        cached = getattr(self, "_hist_cache", None)
+        if cached is not None and cached[0] == gen:
+            return cached[1]
+        out: dict[str, dict[str, int]] = {}
+        for row in self.con.execute(
+            "SELECT call, grid FROM qsos WHERE grid IS NOT NULL AND grid != '' "
+            "AND COALESCE(grid_source, '') != 'remembered'"
+        ):
+            call = (row["call"] or "").strip().upper()
+            grid = (row["grid"] or "").strip().upper()[:4]
+            if not call or len(grid) != 4:
+                continue
+            counts = out.setdefault(call, {})
+            counts[grid] = counts.get(grid, 0) + 1
+        self._hist_cache = (gen, out)
+        return out
+
     def close(self) -> None:
         self.con.close()

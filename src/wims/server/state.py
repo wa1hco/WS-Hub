@@ -246,7 +246,8 @@ def roster_to_dict(scored_rows, not_needed: int, now: float,
                    nodes: dict | None = None,
                    rotators=None,
                    cty=None,
-                   entity_latlon=None) -> dict:
+                   entity_latlon=None,
+                   grid_check=None) -> dict:
     """Snapshot the GridTracker-style call roster (plan §3.5 / §2.2) for the console.
 
     Columns include **Az DX** (`az`), **Az ant** / **Δaz** when a rotator maps to the
@@ -261,7 +262,9 @@ def roster_to_dict(scored_rows, not_needed: int, now: float,
     decode line for the cell tooltip. ``country`` is the DXCC entity name for
     the call (blank when the prefix is unknown). ``continent`` and ``cq_zone``
     are set when the entity table has them, for the cell hover. All of these
-    are additive; older consoles ignore them.
+    are additive; older consoles ignore them. ``grid_check(call, grid, rover=)``
+    is the optional grid plausibility check (``engine/gridcheck.py``); its
+    answer, or None, rides as ``grid_check`` on the row. It only marks.
     """
     cands = []
     for sc, e in scored_rows:
@@ -326,6 +329,12 @@ def roster_to_dict(scored_rows, not_needed: int, now: float,
         raw_msg = getattr(d, "message", None)
         full = raw_msg.strip() if isinstance(raw_msg, str) else ""
         place = _country_fields(c.call, cty=cty, grid=c.grid)
+        gcheck = None
+        if grid_check is not None and c.grid:
+            try:
+                gcheck = grid_check(c.call, c.grid, rover=bool(c.is_rover))
+            except Exception:
+                gcheck = None
         cands.append({
             "id": f"{c.instance_id}|{c.call}|{c.grid or ''}",  # stable row id → click-to-work
             "call": c.call,
@@ -345,6 +354,7 @@ def roster_to_dict(scored_rows, not_needed: int, now: float,
             "grid_assumed": bool(getattr(e, "grid_assumed", False)),
             "grid_tip": getattr(e, "grid_tip", "") or "",
             "grid_stale": bool(getattr(e, "grid_stale", False)),
+            "grid_check": gcheck,
             "band": c.band,
             "mode": d.mode,
             "instance": c.instance_id,
