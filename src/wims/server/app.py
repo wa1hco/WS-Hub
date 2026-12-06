@@ -68,6 +68,7 @@ from wims.udp.spot_tune import plan_spot_tune, rx_offset as _spot_rx_offset  # n
 from wims.engine import scoring as S  # noqa: E402
 from wims.engine.roster import RosterBuilder, is_own_tx_decode  # noqa: E402
 from wims.engine.geo import base_call as _base_call  # noqa: E402
+from wims.engine.gridcheck import GridCheck  # noqa: E402
 from wims.state.logstore import LogStore  # noqa: E402
 from wims.state.heard_grids import (  # noqa: E402
     HeardGrids, _adif_set, _adif_value, default_path as heard_grids_path,
@@ -265,6 +266,18 @@ class LiveFleet:
         # WS Skim: receive-only decodes. Never a WSJT-X instance.
         self._skim = SkimFeed()
         self.skim_pkts = 0
+        # Marks a grid that is impossible for the call, or that disagrees with
+        # the log, CALL3.TXT or what the call sent earlier. Marks only: it never
+        # blocks, never edits the log, and has nothing to do with transmit.
+        self._call3_state: tuple | None = None
+        self._call3_checked = 0.0
+        self._gc_cty = None
+        self._gc_cty_at = 0.0
+        self._gridcheck = GridCheck(
+            cty=self._gridcheck_cty,
+            call3=self._call3_index,
+            log_grids=self._log_grids_for,
+        )
         self._maps: dict[str, ActivityMap] = {}    # per-instance decode-activity map
         self._decodes: deque = deque(maxlen=300)   # rolling fleet-wide decode log
         self._condition = condition
@@ -600,6 +613,47 @@ class LiveFleet:
             return index.centroid(call)
         except Exception:
             return None
+
+    def _gridcheck_cty(self):
+        """The country file for the grid check, re-found at most every 30 s."""
+        now = time.monotonic()
+        if now - self._gc_cty_at >= 30.0 or self._gc_cty_at == 0.0:
+            self._gc_cty = self._country_index()
+            self._gc_cty_at = now
+        return self._gc_cty
+
+    def _call3_index(self):
+        """WSJT-X's CALL3.TXT, or None when this computer does not have one.
+
+        Looked for again at most once a minute, and read again only when the
+        file changes.
+        """
+        now = time.monotonic()
+        state = self._call3_state
+        if state is not None and now - self._call3_checked < 60.0:
+            return state[2]
+        self._call3_checked = now
+        from wims.rules.call3 import Call3Index, find_call3
+        path = find_call3()
+        if path is None:
+            self._call3_state = (None, None, None)
+            return None
+        try:
+            key = (str(path), path.stat().st_mtime)
+        except OSError:
+            self._call3_state = (None, None, None)
+            return None
+        if state is not None and state[0] == key[0] and state[1] == key[1]:
+            return state[2]
+        try:
+            index = Call3Index.load(path)
+        except OSError:
+            index = None
+        self._call3_state = (key[0], key[1], index)
+        return index
+
+    def _log_grids_for(self, call: str) -> dict:
+        return self._log.grid_history().get((call or "").upper(), {})
 
     def _country_index(self):
         """The WSJT-X country file, or None when this computer does not have one."""
@@ -1906,6 +1960,8 @@ class LiveFleet:
             )
         if hit is not None:
             self._cluster.add_skim(hit, now)
+            self._gridcheck.note(
+                getattr(hit, "call", None), getattr(hit, "grid", None), now)
         return True
 
     def observe_wsjtx(self, msg, now, src_ip, src_port=None):
@@ -2042,6 +2098,7 @@ class LiveFleet:
                         # and a missing square stays blank.
                         self._roster.canonicalize(msg, band, now, own_calls=own)
                         self._heard.note_decode(msg, band, now)
+                        self._gridcheck.note_decode(msg, now)
                         dx = (getattr(msg, "dx_call", None) or "").strip().upper()
                         to = _base_call(getattr(msg, "to_call", None))
                         if dx and to and to in own and not getattr(msg, "off_air", False):
@@ -2212,7 +2269,8 @@ class LiveFleet:
                                          nodes=self._tracker.nodes,
                                          rotators=self._rotators,
                                          cty=cty,
-                                         entity_latlon=self._entity_latlon)
+                                         entity_latlon=self._entity_latlon,
+                                         grid_check=self._gridcheck.check)
             # One activity tile per live instance (including empty / no decodes).
             live_ids = set(self._tracker.nodes)
             d["activity"] = [activity_to_dict(self._maps[mid], now=now)
@@ -2408,6 +2466,8 @@ class LiveFleet:
             decodes=list(self._decodes),
             skim_decodes=self._skim.recent_decodes(now),
             skim=self._skim.snapshot(now),
+            grid_check=self._gridcheck.check,
+            grid_seen=self._gridcheck.note,
         ) | {"skim_server": self._skim_server_address(now)}
 
     def _skim_server_address(self, now: float) -> dict:

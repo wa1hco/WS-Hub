@@ -536,6 +536,60 @@ class CtyIndex:
         return Derived(continent, cq, itu, cq_uncertain, itu_uncertain, known)
 
 
+def wsjtx_file_candidates(name: str) -> list[Path]:
+    """Where WSJT-X keeps a data file such as ``cty.dat`` or ``CALL3.TXT``.
+
+    Each WSJT-X data directory, the normal Linux and Windows install folders,
+    and the Flatpak copy. Nothing is read or created here.
+    """
+    candidates: list[Path] = []
+    try:
+        from wims.integrations.wsjtx_logs import config_home, data_home, installed_dirs
+        for folder in installed_dirs():
+            candidates.append(folder / name)
+        candidates.append(data_home() / "WSJT-X" / name)
+        candidates.append(config_home() / name)
+    except Exception:
+        pass
+    for fixed in (
+        "/usr/share/wsjtx",
+        "/usr/local/share/wsjtx",
+        "/usr/share/wsjt",
+    ):
+        candidates.append(Path(fixed) / name)
+    # Flatpak keeps the install under a version-hash folder.
+    flat = "io.sourceforge.wsjt.wsjtx"
+    for base in (Path("/var/lib/flatpak/app"), Path.home() / ".local/share/flatpak/app"):
+        try:
+            for hit in sorted((base / flat).glob("*/*/*/files/share/wsjtx")):
+                candidates.append(hit / name)
+        except OSError:
+            continue
+    for env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = (os.environ.get(env) or "").strip()
+        if not base:
+            continue
+        root = Path(base)
+        candidates.append(root / "WSJT-X" / name)
+        candidates.append(root / "wsjtx" / "bin" / name)
+    return candidates
+
+
+def first_readable(candidates: list[Path]) -> Path | None:
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def find_cty_dat(roots: list[str | Path] | None = None) -> Path | None:
     """The first readable ``cty.dat``.
 
@@ -553,37 +607,4 @@ def find_cty_dat(roots: list[str | Path] | None = None) -> Path | None:
                 if cand.is_file():
                     return cand
         return None
-    candidates: list[Path] = []
-    try:
-        from wims.integrations.wsjtx_logs import config_home, data_home, installed_dirs
-        for folder in installed_dirs():
-            candidates.append(folder / "cty.dat")
-        candidates.append(data_home() / "WSJT-X" / "cty.dat")
-        candidates.append(config_home() / "cty.dat")
-    except Exception:
-        pass
-    for fixed in (
-        "/usr/share/wsjtx/cty.dat",
-        "/usr/local/share/wsjtx/cty.dat",
-        "/usr/share/wsjt/cty.dat",
-    ):
-        candidates.append(Path(fixed))
-    for env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
-        base = (os.environ.get(env) or "").strip()
-        if not base:
-            continue
-        root = Path(base)
-        candidates.append(root / "WSJT-X" / "cty.dat")
-        candidates.append(root / "wsjtx" / "bin" / "cty.dat")
-    seen: set[str] = set()
-    for cand in candidates:
-        key = str(cand)
-        if key in seen:
-            continue
-        seen.add(key)
-        try:
-            if cand.is_file():
-                return cand
-        except OSError:
-            continue
-    return None
+    return first_readable(wsjtx_file_candidates("cty.dat"))

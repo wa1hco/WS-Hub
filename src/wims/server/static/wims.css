@@ -377,6 +377,23 @@ tr.stale-op .idle { color:var(--stale); font-weight:bold; }
   margin-left: 0.25em;
 }
 #ros .grid-stale { cursor: help; }
+/* Grid plausibility marks. Marks only; the row still works as before. */
+.grid-check { cursor: help; }
+.grid-check.grid-bad {
+  background: #c62828; color: #fff;
+  border-radius: 3px; padding: 0 3px; font-weight: 600;
+}
+.grid-check.grid-warn {
+  background: #f9c846; color: #3a2a00;
+  border-radius: 3px; padding: 0 3px;
+}
+.grid-check.grid-info {
+  text-decoration: underline dotted; text-underline-offset: 2px;
+}
+.grid-check.grid-unverified {
+  text-decoration: underline dashed rgba(128, 128, 128, 0.45);
+  text-underline-offset: 3px;
+}
 #ros .ros-msg {
   display: inline-block;
   max-width: 16ch;

@@ -172,7 +172,7 @@ class SpotBook:
 
 
 def with_psk(groups: list[SpotGroup], reports, *, home_grid: str | None,
-             now: float, window_s: float) -> list[SpotGroup]:
+             now: float, window_s: float, grid_seen=None) -> list[SpotGroup]:
     """Spot rows plus PSK Reporter's far stations, for one snapshot.
 
     Each report with exactly one end in the home square names a far
@@ -181,7 +181,9 @@ def with_psk(groups: list[SpotGroup], reports, *, home_grid: str | None,
     band. The book's own rows are copied, not changed, so the next poll
     replaces this data cleanly. The grid is the one on the report, or blank;
     ``build_list`` may fill a blank from remembered heard grids. Nothing
-    here estimates a grid.
+    here estimates a grid. ``grid_seen(call, grid, ts)`` is told each grid a
+    report carries (the grid check's memory; the same report on the next poll
+    is the same hearing).
     """
     from dataclasses import replace
 
@@ -208,6 +210,11 @@ def with_psk(groups: list[SpotGroup], reports, *, home_grid: str | None,
         if far is None:
             continue
         call, grid, heard_here = far
+        if grid_seen is not None and grid:
+            try:
+                grid_seen(call, grid, ts)
+            except Exception:
+                pass
         band = band_label(report.freq_hz, apply_if=False)
         if not band or band == "?":
             continue
@@ -536,6 +543,7 @@ def build_list(
     qsy_cost: float = 8,
     allowed_modes: set[str] | None = None,
     entity_latlon=None,
+    grid_check=None,
     opening_for=None,
     show_cluster: bool = True,
     show_skim: bool = True,
@@ -781,6 +789,14 @@ def build_list(
             row_snr = group.psk_snr
         else:
             row_snr = None
+        # A mark for a grid that cannot be right for this call or disagrees
+        # with what is known. Mark only: the row stays, and nothing is changed.
+        gcheck = None
+        if grid_check is not None and grid:
+            try:
+                gcheck = grid_check(group.call, grid, rover=rover)
+            except Exception:
+                gcheck = None
         rows.append({
             "call": group.call,
             "country": place["country"],
@@ -791,6 +807,7 @@ def build_list(
             "grid_assumed": bool(remembered.get("grid_assumed")),
             "grid_tip": remembered.get("grid_tip") or "",
             "grid_stale": False,
+            "grid_check": gcheck,
             "band": group.band,
             "mode": row_mode,
             "freq_hz": row_freq,
