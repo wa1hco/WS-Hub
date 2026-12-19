@@ -2020,7 +2020,14 @@ function rosCall(c) {
     (c.is_new_mult && !labeled ? '<span class="badge" title="' + escAttr(c.mult_reason || '') + '">mult</span>' : '') +
     rosChase(c) +
     (c.is_rover ? '<span class="badge rover">R</span>' : '');
-  return `${esc(c.call)}${badges}`;
+  let qmark = "";
+  if (c && c.tentative) {
+    const bits = ["Tentative ID"];
+    if (c.confidence != null) bits.push(Math.round(Number(c.confidence) * 100) + "% confidence");
+    if (c.copies != null) bits.push(c.copies + "x copy");
+    qmark = `<span class="tentative-q" title="${escAttr(bits.join(" · "))}">?</span>`;
+  }
+  return `${esc(c.call)}${qmark}${badges}`;
 }
 const CONTINENT_NAME = {
   NA: "North America", SA: "South America", EU: "Europe",
@@ -3349,11 +3356,36 @@ function spotQsy(row) {
   return `<span class="${cls}" title="${escAttr(tip)}">${esc(word)}</span>`;
 }
 
+function safeHttpUrl(url) {
+  const s = String(url || "").trim();
+  return /^https?:\/\/[^\s]+$/i.test(s) ? s : "";
+}
+
+function nativeSkimTooltip(row) {
+  const lines = [];
+  const name = row.skimmer_name || row.skimmer_source_id || "Skimmer";
+  const kind = row.skimmer_kind ? " (" + String(row.skimmer_kind).toUpperCase() + ")" : "";
+  const meta = [];
+  if (row.skim_snr != null) meta.push((row.skim_snr > 0 ? "+" : "") + row.skim_snr + " dB");
+  if (row.wpm != null) meta.push(row.wpm + " WPM");
+  if (row.confidence != null) meta.push(Math.round(Number(row.confidence) * 100) + "% conf");
+  if (row.copies != null) meta.push(row.copies + "x");
+  if (row.tentative) meta.push("tentative");
+  lines.push("Heard here by " + name + kind + (meta.length ? " — " + meta.join(", ") : "") + ". Receive only.");
+  if (row.gist) lines.push("Gist: " + row.gist);
+  if (row.transcript && row.transcript !== row.gist) lines.push("Transcript: " + row.transcript);
+  if (safeHttpUrl(row.audio_url)) lines.push("Listen: " + safeHttpUrl(row.audio_url));
+  return lines.join("\n");
+}
+
 function spotSource(row) {
   const tag = (row && row.source_tag) ||
     (row && row.source === "skim" ? "SKIM" : row && row.source === "psk" ? "PSKR" : "CLU");
-  const kind = tag === "SKIM" ? "skim" : tag === "PSKR" ? "psk" : "clu";
-  let tip = tag === "SKIM"
+  const isNative = !!(row && row.native_skimmer);
+  const kind = isNative ? "skim skim-native" : (tag === "SKIM" ? "skim" : tag === "PSKR" ? "psk" : "clu");
+  let tip = isNative
+    ? nativeSkimTooltip(row)
+    : tag === "SKIM"
     ? "Heard here by WS Skim" + ((row.skim_receivers || []).length ? " (" + row.skim_receivers.join(", ") + ")" : "") +
       (row.skim_snr != null ? ", " + (row.skim_snr > 0 ? "+" : "") + row.skim_snr + " dB" : "") +
       (row.also_cluster ? ". Also on the DX cluster." : ".") + " Receive only."
@@ -3451,7 +3483,7 @@ function spotTitle(row) {
     factors,
     row.km != null ? ((row.bearing_source === "dxcc" ? "~" : "") + Math.round(Number(row.km)) + " km") : "",
     who ? ("Spotters: " + who) : "",
-    row.heard_here ? "Heard here by WS Skim. Receive only." : "",
+    row.native_skimmer ? nativeSkimTooltip(row) : (row.heard_here ? "Heard here by WS Skim. Receive only." : ""),
     row.source === "psk" ? (row.psk_reason || "PSK Reporter. Receive only.") : "",
     SPOT_CLICK_TIP,
   ].filter(Boolean).join("\n");
@@ -4022,6 +4054,123 @@ function renderCluster(c) {
 
 // -- dispatch + connect ----------------------------------------------------- //
 
+function fmtDur(sec) {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n < 0) return "-";
+  if (n < 60) return Math.round(n) + "s";
+  const m = Math.floor(n / 60);
+  const s = Math.round(n % 60);
+  return m + "m " + String(s).padStart(2, "0") + "s";
+}
+
+function renderBandActivity(rows) {
+  const section = $("band-act-section");
+  const body = $("band-act-body");
+  if (!section || !body) return;
+  const list = Array.isArray(rows) ? rows : [];
+  section.hidden = list.length === 0;
+  const summary = $("band-act-summary");
+  if (summary) {
+    const liveCount = list.filter(r => r.active).length;
+    const recentCount = list.length - liveCount;
+    const bits = [];
+    if (liveCount) bits.push(liveCount + " live");
+    if (recentCount) bits.push(recentCount + " recent");
+    summary.textContent = bits.join(" · ");
+  }
+  if (!list.length) {
+    body.innerHTML = "";
+    return;
+  }
+  body.innerHTML = list.map(r => {
+    const stateHtml = r.active
+      ? '<span class="act-pill live">Live</span>'
+      : `<span class="act-pill ended">${esc(age(r.age_s))}</span>`;
+    const chLabel = [r.repeater || "", r.channel || ""].filter(Boolean).join(" · ") || "-";
+    const chType = r.channel_type ? `<span class="act-chtype">${esc(r.channel_type)}</span>` : "";
+    const ctcss = r.ctcss_hz != null ? `<span class="act-ctcss">PL ${esc(String(r.ctcss_hz))}</span>` : "";
+    const snr = r.snr_db != null ? (r.snr_db > 0 ? "+" : "") + Math.round(Number(r.snr_db)) + " dB" : "-";
+    const callsHtml = (r.calls || []).length
+      ? (r.calls || []).map(c => {
+          const tipBits = [c.call];
+          if (c.role && c.role !== "unknown") tipBits.push(c.role);
+          if (c.confidence != null) tipBits.push(Math.round(Number(c.confidence) * 100) + "%");
+          if (c.copies != null) tipBits.push(c.copies + "x");
+          if (c.tentative) tipBits.push("tentative");
+          const q = c.tentative ? '<span class="tentative-q">?</span>' : "";
+          return `<span class="act-call" title="${escAttr(tipBits.join(" · "))}">${esc(c.call)}${q}</span>`;
+        }).join("")
+      : '<span class="meta">—</span>';
+    const text = r.gist || r.transcript || "";
+    const fullText = [r.gist || "", r.transcript && r.transcript !== r.gist ? r.transcript : ""].filter(Boolean).join("\n");
+    const listen = safeHttpUrl(r.listen_url);
+    const clip = safeHttpUrl(r.audio_url);
+    const audioLinks = [];
+    if (listen) {
+      audioLinks.push(`<a class="act-link" href="${escAttr(listen)}" target="_blank" rel="noopener noreferrer">Listen</a>`);
+    }
+    if (clip && clip !== listen) {
+      audioLinks.push(`<a class="act-link" href="${escAttr(clip)}" target="_blank" rel="noopener noreferrer">Clip</a>`);
+    }
+    const listenHtml = audioLinks.length ? audioLinks.join(' <span class="meta">·</span> ') : "-";
+    const rowTip = [
+      (r.source_name || r.source_id || "Skimmer") + (r.source_kind ? " (" + String(r.source_kind).toUpperCase() + ")" : ""),
+      r.freq_mhz ? r.freq_mhz + " MHz " + (r.mode || "") : "",
+      fullText,
+    ].filter(Boolean).join("\n");
+    return `<tr class="${r.active ? "act-live" : "act-ended"}" title="${escAttr(rowTip)}">` +
+      `<td>${stateHtml}</td>` +
+      `<td>${esc(fmtBand(r.band || "-"))}</td>` +
+      `<td class="num">${esc(r.freq_mhz || (r.freq_hz ? (r.freq_hz / 1e6).toFixed(4) : "-"))}</td>` +
+      `<td>${esc(r.mode || "-")}</td>` +
+      `<td>${esc(chLabel)}${chType}${ctcss}</td>` +
+      `<td class="num">${esc(snr)}</td>` +
+      `<td class="num">${esc(fmtDur(r.duration_s))}</td>` +
+      `<td>${callsHtml}</td>` +
+      `<td class="act-text" title="${escAttr(fullText)}">${esc(text || "-")}</td>` +
+      `<td>${listenHtml}</td>` +
+      `</tr>`;
+  }).join("");
+}
+
+function renderNativeSkimmers(skimmers) {
+  const empty = $("native-skimmers-empty");
+  const tbl = $("native-skimmers-tbl");
+  const body = $("native-skimmers-body");
+  if (!tbl || !body) return;
+  const list = Array.isArray(skimmers) ? skimmers : [];
+  if (empty) empty.hidden = list.length > 0;
+  tbl.hidden = list.length === 0;
+  if (!list.length) {
+    body.innerHTML = "";
+    return;
+  }
+  body.innerHTML = list.map(sk => {
+    const statusHtml = sk.online
+      ? '<span class="skim-online">online</span>'
+      : '<span class="skim-offline">offline</span>';
+    const hw = [sk.receiver || "", sk.antenna || ""].filter(Boolean).join(" / ") || (sk.host || "-");
+    const ui = safeHttpUrl(sk.ui_url);
+    const uiHtml = ui
+      ? `<a class="act-link" href="${escAttr(ui)}" target="_blank" rel="noopener noreferrer">Open</a>`
+      : "-";
+    const tipBits = [sk.source_id];
+    if (sk.host) tipBits.push("host: " + sk.host);
+    if (sk.version) tipBits.push("v" + sk.version);
+    if ((sk.modes || []).length) tipBits.push("modes: " + sk.modes.join(", "));
+    return `<tr title="${escAttr(tipBits.join(" · "))}">` +
+      `<td><b>${esc(sk.name || sk.source_id)}</b></td>` +
+      `<td>${esc((sk.kind || "other").toUpperCase())}</td>` +
+      `<td>${statusHtml}</td>` +
+      `<td>${esc(hw)}</td>` +
+      `<td class="num">${esc(String(sk.spot_count || 0))}</td>` +
+      `<td class="num">${esc(String(sk.activity_count || 0))}</td>` +
+      `<td class="num">${esc(age(sk.age_s))}</td>` +
+      `<td>${uiHtml}</td>` +
+      `</tr>`;
+  }).join("");
+}
+
 function render(s) {
   renderHeader(s);
   renderSystem(s);
@@ -4033,6 +4182,8 @@ function render(s) {
   _rosOffered = operateOfferedBands(s);
   renderRoster(s.roster);
   renderCluster(s.cluster);
+  renderUnlessHovered("band-act-body", renderBandActivity, s.band_activity);
+  renderUnlessHovered("native-skimmers-body", renderNativeSkimmers, s.skimmers);
   renderUnlessHovered("inst-body", renderInstances, s);
   renderActivity(s.activity);
   renderUnlessHovered("dlog-body", renderDecodes, s.decodes); // no-op unless #dlog-body exists

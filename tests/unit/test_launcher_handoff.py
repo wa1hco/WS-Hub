@@ -387,92 +387,114 @@ class RaiseWindowDisplayTests(unittest.TestCase):
         if shutil.which("Xvfb") is None:
             self.skipTest("Xvfb is not installed")
         try:
-            import tkinter as tk
+            import tkinter  # noqa: F401
         except ImportError:
             self.skipTest("window library is not installed")
 
-        from wims.launcher.handoff import (
-            request_running_launcher,
-            service_raise_requests,
-            start_raise_server,
-        )
-
+        # Run Tk in a child process so Tcl_Finalize() closes the X11 display
+        # connection cleanly while Xvfb is still alive. Otherwise Python 3.14 /
+        # Tk keeps the X11 connection open until interpreter exit and hits
+        # libX11's fatal XIO error after the test terminates Xvfb.
         display = f":{220 + (os.getpid() % 60)}"
         xvfb = subprocess.Popen(
             ["Xvfb", display, "-screen", "0", "1024x768x24"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        old_display = os.environ.get("DISPLAY")
-        os.environ["DISPLAY"] = display
-        root = None
         try:
             if not _wait_xvfb(display, xvfb):
                 self.skipTest("display did not open")
-            try:
-                root = tk.Tk()
-            except Exception:
+            env = dict(os.environ)
+            env["DISPLAY"] = display
+            env["PYTHONPATH"] = str(SRC) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            child_code = """
+import sys, threading, time
+import tkinter as tk
+from wims.launcher.handoff import (
+    request_running_launcher,
+    service_raise_requests,
+    start_raise_server,
+)
+
+try:
+    root = tk.Tk()
+except Exception:
+    sys.exit(77)
+
+try:
+    root.withdraw()
+    root.update()
+    hidden = root.state()
+    if hidden != "withdrawn":
+        root.iconify()
+        root.update()
+        hidden = root.state()
+    assert hidden in ("withdrawn", "iconic"), f"unexpected hidden state: {hidden}"
+
+    attr_calls = []
+    real_attributes = root.attributes
+
+    def _record_attributes(name, value=None):
+        attr_calls.append((name, value))
+        if value is None:
+            return real_attributes(name)
+        return real_attributes(name, value)
+
+    root.attributes = _record_attributes
+    assert start_raise_server(), "start_raise_server() returned False"
+    result = {}
+
+    def client():
+        result["ok"] = request_running_launcher(timeout=3)
+
+    threading.Thread(target=client, daemon=True).start()
+
+    def poll():
+        service_raise_requests(root)
+        if "ok" in result:
+            root.quit()
+            return
+        root.after(30, poll)
+
+    root.after(30, poll)
+    root.after(4000, root.quit)
+    root.mainloop()
+    assert result.get("ok"), f"handoff failed: {result}"
+    assert root.state() == "normal", f"expected normal state, got {root.state()}"
+    assert ("-topmost", True) in attr_calls, f"missing topmost True in {attr_calls}"
+    time.sleep(0.25)
+    root.update()
+    assert ("-topmost", False) in attr_calls, f"missing topmost False in {attr_calls}"
+finally:
+    try:
+        del root.attributes
+    except Exception:
+        pass
+    try:
+        root.destroy()
+    except Exception:
+        pass
+"""
+            proc = subprocess.run(
+                [sys.executable, "-c", child_code],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if proc.returncode == 77:
                 self.skipTest("display did not open")
-            root.withdraw()
-            root.update()
-            hidden = root.state()
-            if hidden != "withdrawn":
-                root.iconify()
-                root.update()
-                hidden = root.state()
-            self.assertIn(hidden, ("withdrawn", "iconic"))
-            # Xvfb has no window manager, so -topmost is accepted and then
-            # reads back as off. Record the calls on the real Tk object.
-            attr_calls: list[tuple] = []
-            real_attributes = root.attributes
-
-            def _record_attributes(name, value=None):
-                attr_calls.append((name, value))
-                if value is None:
-                    return real_attributes(name)
-                return real_attributes(name, value)
-
-            root.attributes = _record_attributes
-            self.assertTrue(start_raise_server())
-            result: dict[str, bool] = {}
-
-            def client() -> None:
-                result["ok"] = request_running_launcher(timeout=3)
-
-            threading.Thread(target=client, daemon=True).start()
-
-            def poll() -> None:
-                service_raise_requests(root)
-                if "ok" in result:
-                    root.quit()
-                    return
-                root.after(30, poll)
-
-            root.after(30, poll)
-            root.after(4000, root.quit)
-            root.mainloop()
-            self.assertTrue(result.get("ok"))
-            self.assertEqual(root.state(), "normal")
-            self.assertIn(("-topmost", True), attr_calls)
-            time.sleep(0.25)
-            root.update()
-            self.assertIn(("-topmost", False), attr_calls)
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"real-window child failed (rc={proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}",
+            )
         finally:
-            if root is not None:
-                try:
-                    root.destroy()
-                except Exception:
-                    pass
-            if old_display is None:
-                os.environ.pop("DISPLAY", None)
-            else:
-                os.environ["DISPLAY"] = old_display
             xvfb.terminate()
             try:
                 xvfb.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 xvfb.kill()
-
 
 def _wait_pending(n: int, timeout: float = 2.0) -> bool:
     from wims.launcher.handoff import pending_raise_count

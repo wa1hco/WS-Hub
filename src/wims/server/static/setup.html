@@ -169,7 +169,17 @@
     </span>
   </div>
   <p id="skim-setup-line" class="hint" style="font-size:12px;margin:6px 0 4px 0"></p>
-  <p id="skim-server-hint" class="hint" style="font-size:12px;margin:0 0 12px 0"></p>
+  <p id="skim-server-hint" class="hint" style="font-size:12px;margin:0 0 8px 0"></p>
+  <div id="native-skimmers-wrap" style="margin:6px 0 14px 0">
+    <p id="native-skimmers-empty" class="hint" style="font-size:12px;margin:0">No HTTP skimmers reporting yet (<code>POST /api/skim/v1/events</code>).</p>
+    <table id="native-skimmers-tbl" class="tight" hidden>
+      <thead><tr>
+        <th>Skimmer</th><th>Kind</th><th>Status</th><th>Receiver / Antenna</th>
+        <th class="num">Spots</th><th class="num">Activity</th><th class="num">Seen</th><th>UI</th>
+      </tr></thead>
+      <tbody id="native-skimmers-body"></tbody>
+    </table>
+  </div>
 
   <h2>Networking checklist</h2>
   <p class="hint" style="font-size:12px;color:var(--dim);margin:0 0 6px 0">
