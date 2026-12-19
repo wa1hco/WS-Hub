@@ -189,6 +189,23 @@ def test_other_continents_and_open_ocean_are_red_for_a_us_call():
     assert gc.check("W1AW", g(-34.0, 151.0))["level"] == BAD  # Sydney
 
 
+def test_mid_atlantic_grid_is_labeled_open_ocean_not_north_america():
+    gc = _check()
+    # WS8JLP sending GM89PW (~39.9 N, 42.7 W, mid-North Atlantic): red, and
+    # must say open ocean (likely typo), never North America.
+    got = gc.check("WS8JLP", "GM89PW")
+    assert got is not None
+    assert got["level"] == BAD
+    assert "open ocean" in got["tip"]
+    assert "likely typo" in got["tip"]
+    assert "North America" not in got["tip"]
+    # Lowercase 6-char and 4-char forms behave the same.
+    got_low = gc.check("WS8JLP", "gm89pw")
+    assert got_low == got
+    got4 = gc.check("WS8JLP", "GM89")
+    assert got4 is not None and got4["level"] == BAD and "open ocean" in got4["tip"]
+
+
 def test_canada_and_greenland_far_north_are_not_flagged():
     gc = _check()
     # Alert, Nunavut (82.5 N), Eureka, Resolute, Iqaluit

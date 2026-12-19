@@ -376,6 +376,12 @@ class ClusterService:
             )
             self._book.prune(now, DEFAULT_TTL_S)
 
+    def add_native_skim(self, spot, now: float) -> None:
+        """One native Skimmer Protocol v1 spot heard here. Receive only."""
+        with self._lock:
+            self._book.add_native_skim(spot, now)
+            self._book.prune(now, DEFAULT_TTL_S)
+
     def ingest(self, line: str, now: float) -> bool:
         """Test helper. Parse one line into the book. No network."""
         spot = parse_spot(line)

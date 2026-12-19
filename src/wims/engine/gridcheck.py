@@ -161,6 +161,35 @@ def _touches(rect: Box, boxes: tuple[Box, ...], tol: float) -> bool:
     return False
 
 
+# Tighter continental land boxes used only to label *where* an already-impossible
+# grid sits in the hover tooltip. Keeps mid-ocean squares (e.g. GM89PW in the
+# mid-Atlantic) from being mislabeled as a continent because _CONTINENT_BOXES
+# stretches wide to cover distant islands like Greenland.
+_LAND_BOXES: dict[str, tuple[Box, ...]] = {
+    "NA": (
+        (45.0, 72.0, -168.0, -52.0),   # Alaska, Canada, northern US, Newfoundland
+        (24.0, 45.0, -126.0, -66.0),   # Lower 48 US, northern Mexico
+        (7.0, 24.0, -118.0, -59.0),    # Mexico, Central America, Caribbean
+        (59.5, 84.0, -74.0, -11.0),    # Greenland
+    ),
+    "SA": ((-56.0, 13.0, -82.0, -34.0),),
+    "EU": (
+        (35.0, 72.0, -10.5, 60.0),     # Continental Europe, UK, Ireland, Scandinavia
+        (63.0, 67.0, -25.0, -13.0),    # Iceland
+        (36.5, 40.0, -31.5, -24.5),    # Azores
+    ),
+    "AF": ((-35.5, 37.5, -18.0, 52.0),),
+    "AS": (
+        (-11.0, 78.0, 26.0, 146.0),    # Asia mainland, Japan, SE Asia
+        (50.0, 72.0, 146.0, 180.0),    # Far East Siberia, Kamchatka
+    ),
+    "OC": (
+        (-47.5, -10.0, 112.0, 179.0),  # Australia, New Zealand, Melanesia
+        (18.5, 23.0, -161.0, -154.5),  # Hawaii
+    ),
+}
+
+
 def _where(rect: Box) -> str:
     """Plain words for where a square is, for the hover."""
     lat = (rect[0] + rect[1]) / 2.0
@@ -170,7 +199,7 @@ def _where(rect: Box) -> str:
     if lat <= -60.0:
         return "Antarctic"
     for code in ("NA", "SA", "EU", "AF", "AS", "OC"):
-        for b_lat0, b_lat1, b_lon0, b_lon1 in _CONTINENT_BOXES[code]:
+        for b_lat0, b_lat1, b_lon0, b_lon1 in _LAND_BOXES[code]:
             if b_lat0 <= lat <= b_lat1 and b_lon0 <= lon <= b_lon1:
                 return _CONTINENT_WORDS[code]
     return "open ocean"

@@ -77,7 +77,12 @@ from wims.state.heard_grids import (  # noqa: E402
 from wims.state import last_log as last_log_pref  # noqa: E402
 from wims.integrations.logsource import N1mmLogSource  # noqa: E402
 from wims.integrations.cluster.client import ClusterService  # noqa: E402
-from wims.integrations.cluster.skim import SkimFeed  # noqa: E402
+from wims.integrations.cluster.skim import SkimFeed
+from wims.integrations.cluster.skimmer_hub import (
+    MAX_PAYLOAD_BYTES as SKIM_MAX_PAYLOAD_BYTES,
+    SkimmerHub,
+    hello_payload as skimmer_hello_payload,
+)  # noqa: E402
 from wims.integrations.cluster.modes import canonical_mode as _spot_mode  # noqa: E402
 from wims.integrations.cluster.parse import (  # noqa: E402
     valid_cluster_login as _cluster_login_ok,
@@ -266,6 +271,8 @@ class LiveFleet:
         # WS Skim: receive-only decodes. Never a WSJT-X instance.
         self._skim = SkimFeed()
         self.skim_pkts = 0
+        # Native Skimmer Protocol v1 (CW, FM, SSB/Whisper HTTP JSON ingest).
+        self._skimmer_hub = SkimmerHub()
         # Marks a grid that is impossible for the call, or that disagrees with
         # the log, CALL3.TXT or what the call sent earlier. Marks only: it never
         # blocks, never edits the log, and has nothing to do with transmit.
@@ -2333,7 +2340,30 @@ class LiveFleet:
             d["log_access"] = list(self._log_access_rows)
             d["log_in_use"] = dict(self._log_in_use)
             d["cluster"] = self._cluster_public_locked(now)
+            d["skimmers"] = self._skimmer_hub.skimmers_snapshot(now)
+            d["band_activity"] = self._skimmer_hub.activity_snapshot(now)
             return d
+
+    def skimmer_hello(self) -> dict:
+        """GET /api/skim/v1/hello discovery payload."""
+        return skimmer_hello_payload(
+            site_id=socket.gethostname(),
+            version=SERVER_VERSION,
+        )
+
+    def ingest_skimmer_events(self, payload, now: float | None = None) -> tuple[int, dict]:
+        """POST /api/skim/v1/events ingest. Strictly receive-only."""
+        stamp = time.time() if now is None else float(now)
+
+        def _on_spot(spot) -> None:
+            self._cluster.add_native_skim(spot, spot.ts or stamp)
+            if spot.grid:
+                try:
+                    self._gridcheck.note(spot.call, spot.grid, spot.ts or stamp)
+                except Exception:
+                    pass
+
+        return self._skimmer_hub.ingest(payload, now=stamp, on_spot=_on_spot)
 
     def _grid_text(self, grid: str | None) -> str:
         g = (grid or "").strip().upper()
@@ -3522,6 +3552,8 @@ def make_handler(live: LiveFleet, refresh: float):
                 self._send_json(200, {"ok": True, **live.seat_profile_public()})
             elif path == "/api/logs/check":
                 self._send_json(200, live.check_logs(start=False))
+            elif path == "/api/skim/v1/hello":
+                self._send_json(200, live.skimmer_hello())
             elif path == "/api/console/presence":
                 # Local pages only. A remote viewer does not show up here.
                 self._send_json(200, get_hub().presence(time.monotonic()))
@@ -3622,7 +3654,27 @@ def make_handler(live: LiveFleet, refresh: float):
                         target=_stop, name="wims-shutdown", daemon=True,
                     ).start()
                 return
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                return
+            if length < 0:
+                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                return
+            if path == "/api/skim/v1/events":
+                if length > SKIM_MAX_PAYLOAD_BYTES:
+                    self._send_json(413, {"ok": False, "error": "payload_too_large"})
+                    return
+                raw = self.rfile.read(length) if length else b""
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(400, {"ok": False, "error": "invalid JSON"})
+                    return
+                status, resp = live.ingest_skimmer_events(body)
+                self._send_json(status, resp)
+                return
             raw = self.rfile.read(length) if length else b"{}"
             try:
                 body = json.loads(raw.decode("utf-8") or "{}")

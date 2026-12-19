@@ -84,6 +84,21 @@ class SpotGroup:
     psk_reports: int = 0
     psk_heard_here: bool = False   # a home-square receiver heard this call
     psk_hears_home: bool = False   # this call heard a home-square sender
+    # Native Skimmer Protocol v1 metadata (CW, FM, SSB/Whisper, etc.).
+    native_source_id: str = ""
+    native_source_name: str = ""
+    native_source_kind: str = ""
+    native_confidence: float | None = None
+    native_copies: int | None = None
+    native_tentative: bool = False
+    native_role: str = ""
+    native_transcript: str = ""
+    native_gist: str = ""
+    native_wpm: int | None = None
+    native_audio_url: str = ""
+    native_activity_id: str = ""
+    native_spot_id: str = ""
+    native_seen: float = 0.0
 
 
 def _hhmm(now: float) -> str:
@@ -149,6 +164,52 @@ class SpotBook:
         row.skimmers[receiver or "Skim"] = now
         if grid and (not row.grid or len(grid) >= len(row.grid)):
             row.grid = grid
+
+    def add_native_skim(self, spot, now: float) -> None:
+        """A native Skimmer Protocol v1 spot heard here. Explicit mode, receive only."""
+        call = (getattr(spot, "call", "") or "").strip().upper()
+        band = (getattr(spot, "band", "") or "").strip()
+        mode = (getattr(spot, "mode", "") or "").strip().upper()
+        freq_hz = int(getattr(spot, "freq_hz", 0) or 0)
+        if not call or not band or not mode or freq_hz <= 0:
+            return
+        source_id = (getattr(spot, "source_id", "") or "").strip()
+        source_name = (getattr(spot, "source_name", "") or source_id or "Skimmer").strip()
+        source_kind = (getattr(spot, "source_kind", "") or "").strip().lower()
+        grid = getattr(spot, "grid", None) or None
+        snr_db = getattr(spot, "snr_db", None)
+        snr_int = None if snr_db is None else round(float(snr_db))
+        key = (call, band)
+        row = self._rows.get(key)
+        if row is None:
+            row = SpotGroup(
+                call=call, band=band, mode=mode, freq_hz=freq_hz,
+                comment="", grid=grid, last_seen=now, hhmm=_hhmm(now),
+            )
+            self._rows[key] = row
+        row.mode = mode
+        row.freq_hz = freq_hz
+        row.skim_freq_hz = freq_hz
+        row.last_seen = max(row.last_seen, now)
+        row.skim_seen = now
+        row.skim_snr = snr_int
+        row.skimmers[source_name] = now
+        if grid and (not row.grid or len(grid) >= len(row.grid)):
+            row.grid = grid
+        row.native_source_id = source_id
+        row.native_source_name = source_name
+        row.native_source_kind = source_kind
+        row.native_confidence = getattr(spot, "confidence", None)
+        row.native_copies = getattr(spot, "copies", None)
+        row.native_tentative = bool(getattr(spot, "tentative", False))
+        row.native_role = (getattr(spot, "role", "") or "").strip()
+        row.native_transcript = (getattr(spot, "transcript", "") or "").strip()
+        row.native_gist = (getattr(spot, "gist", "") or "").strip()
+        row.native_wpm = getattr(spot, "wpm", None)
+        row.native_audio_url = (getattr(spot, "audio_url", "") or "").strip()
+        row.native_activity_id = (getattr(spot, "activity_id", "") or "").strip()
+        row.native_spot_id = (getattr(spot, "spot_id", "") or "").strip()
+        row.native_seen = now
 
     def drop_cluster(self) -> None:
         """Forget cluster spots (cluster turned off). Skim rows stay."""
@@ -670,10 +731,14 @@ def build_list(
         if best is not None:
             near_amt = spotter_near_amount(best)
             near_detail = f"{best_call} {display_km(best)} km away"
+        as_native = as_skim and bool(group.native_source_id) and (now - group.native_seen) <= ttl_s
         skim_names = sorted(group.skimmers) if as_skim else []
         if as_skim:
             near_amt = spotter_near_amount(0.0)
-            near_detail = "heard here by WS Skim " + ", ".join(skim_names)
+            if as_native:
+                near_detail = "heard here by " + (group.native_source_name or group.native_source_id)
+            else:
+                near_detail = "heard here by WS Skim " + ", ".join(skim_names)
         psk_names = sorted(group.psk_near) if as_psk else []
         if as_psk:
             near_amt = spotter_near_amount(0.0)
@@ -748,10 +813,27 @@ def build_list(
             snr = group.skim_snr
             snr_words = f", {snr:+d} dB" if snr is not None else ""
             ago = int(max(0.0, now - group.skim_seen))
-            skim_reason = (
-                f"Heard here by WS Skim {', '.join(skim_names)}{snr_words}, "
-                f"{ago} s ago. Receive only."
-            )
+            if as_native:
+                parts = [f"Heard here by {group.native_source_name or group.native_source_id}"]
+                if group.native_source_kind:
+                    parts[0] += f" ({group.native_source_kind.upper()})"
+                if snr is not None:
+                    parts.append(f"{snr:+d} dB")
+                if group.native_wpm is not None:
+                    parts.append(f"{group.native_wpm} WPM")
+                if group.native_confidence is not None:
+                    parts.append(f"conf {round(group.native_confidence * 100)}%")
+                if group.native_copies is not None:
+                    parts.append(f"{group.native_copies}x")
+                if group.native_tentative:
+                    parts.append("tentative")
+                parts.append(f"{ago} s ago")
+                skim_reason = ", ".join(parts) + ". Receive only."
+            else:
+                skim_reason = (
+                    f"Heard here by WS Skim {', '.join(skim_names)}{snr_words}, "
+                    f"{ago} s ago. Receive only."
+                )
             open_path = True
             open_reason = skim_reason
         psk_reason = ""
@@ -767,8 +849,8 @@ def build_list(
         )
         if as_skim:
             latest_skim = max(group.skimmers.items(), key=lambda kv: (kv[1], kv[0]))[0]
-            spotter = f"Skim {latest_skim}"
-            heard_by = latest_skim
+            spotter = (group.native_source_name or latest_skim) if as_native else f"Skim {latest_skim}"
+            heard_by = (group.native_source_name or latest_skim) if as_native else latest_skim
         elif as_psk:
             latest_psk = max(group.psk_near.items(), key=lambda kv: (kv[1], kv[0]))[0]
             # Just the receiver's call: no SSID, no "+N more" count.
@@ -864,6 +946,20 @@ def build_list(
             "psk_reason": psk_reason,
             "also_cluster_psk": bool(as_psk and group.spotters),
             "dim": (not as_skim) and (not as_psk) and open_path is False,
+            "native_skimmer": bool(as_native),
+            "tentative": bool(as_native and group.native_tentative),
+            "confidence": group.native_confidence if as_native else None,
+            "copies": group.native_copies if as_native else None,
+            "transcript": group.native_transcript if as_native else "",
+            "gist": group.native_gist if as_native else "",
+            "wpm": group.native_wpm if as_native else None,
+            "audio_url": group.native_audio_url if as_native else "",
+            "skimmer_source_id": group.native_source_id if as_native else "",
+            "skimmer_name": group.native_source_name if as_native else "",
+            "skimmer_kind": group.native_source_kind if as_native else "",
+            "skimmer_role": group.native_role if as_native else "",
+            "activity_id": group.native_activity_id if as_native else "",
+            "spot_id": group.native_spot_id if as_native else "",
         })
     # Heard here first, then likely-workable, then score. Unlikely spots
     # stay listed.
