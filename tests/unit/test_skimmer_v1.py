@@ -223,7 +223,8 @@ def test_spot_linking_spot_id_updates_and_spotbook_pipeline():
     assert acts[0]["calls"][0]["call"] == "K1WHS"
     assert acts[0]["calls"][0]["tentative"] is True
     assert acts[0]["gist"] == "CQ 2m simplex"
-    assert acts[0]["listen_url"] == "http://192.168.1.50:8085/clip/1.wav"
+    assert acts[0]["listen_url"] == ""
+    assert acts[0]["audio_url"] == "http://192.168.1.50:8085/clip/1.wav"
 
     # Build Spotted list: skips range gate, preserves explicit mode, runs grid check
     rows, _drops = build_list(
@@ -283,6 +284,95 @@ def test_spot_linking_spot_id_updates_and_spotbook_pipeline():
     assert fm_row2["copies"] == 2
     assert fm_row2["gist"] == "CQ 2m simplex"  # preserved from prior spot_id
     assert hub.activity_snapshot(NOW + 7)[0]["calls"][0]["tentative"] is False
+
+
+def test_activity_optional_fm_fields_and_spot_merge():
+    hub = SkimmerHub()
+    # 1. Start with live listen_url and subband alias; end with distinct audio_url,
+    #    transcript, gist, and calls (no spot event needed for repeater chatter).
+    code, resp = hub.ingest({
+        "v": 1,
+        "source_id": "fm-2m",
+        "events": [
+            {
+                "type": "activity",
+                "activity_id": "rep-1",
+                "state": "start",
+                "freq_hz": 146_940_000,
+                "mode": "FM",
+                "channel": "146.94",
+                "repeater": "W1KOO",
+                "subband": "repeater",
+                "listen_url": "http://192.168.1.50:8085/live/146940",
+                "ts": NOW,
+            },
+            {
+                "type": "activity",
+                "activity_id": "rep-1",
+                "state": "end",
+                "duration_s": 12.4,
+                "audio_url": "http://192.168.1.50:8085/api/clips/rep-1.wav",
+                "gist": "Local ragchew about 6m opening",
+                "transcript": "Yeah 6 meters is wide open into FN42 right now",
+                "calls": ["w1ve", "K1WHS", "W1VE"],
+                "ts": NOW + 12,
+            },
+        ],
+    }, now=NOW + 12)
+    assert code == 200 and resp["accepted"] == 2 and resp["rejected"] == []
+
+    rows = hub.activity_snapshot(NOW + 13)
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["channel_type"] == "repeater"
+    assert r["listen_url"] == "http://192.168.1.50:8085/live/146940"
+    assert r["audio_url"] == "http://192.168.1.50:8085/api/clips/rep-1.wav"
+    assert r["gist"] == "Local ragchew about 6m opening"
+    assert r["transcript"] == "Yeah 6 meters is wide open into FN42 right now"
+    assert [c["call"] for c in r["calls"]] == ["W1VE", "K1WHS"]
+
+    # 2. Linked spot upgrades an existing call entry with confidence/tentative metadata;
+    #    a subsequent activity update repeating calls must NOT downgrade that metadata.
+    hub.ingest({
+        "v": 1,
+        "source_id": "fm-2m",
+        "events": [
+            {
+                "type": "spot",
+                "activity_id": "rep-1",
+                "call": "K1WHS",
+                "freq_hz": 146_940_000,
+                "mode": "FM",
+                "confidence": 0.62,
+                "copies": 1,
+                "role": "id",
+                "ts": NOW + 14,
+            },
+            {
+                "type": "activity",
+                "activity_id": "rep-1",
+                "state": "end",
+                "channel_type": "simplex",
+                "subband": "repeater",
+                "calls": ["K1WHS", "N1MM"],
+                "audio_url": "javascript:alert(1)",
+                "gist": "",
+                "ts": NOW + 15,
+            },
+        ],
+    }, now=NOW + 15)
+
+    r2 = hub.activity_snapshot(NOW + 16)[0]
+    by_call = {c["call"]: c for c in r2["calls"]}
+    assert set(by_call) == {"W1VE", "K1WHS", "N1MM"}
+    assert by_call["K1WHS"]["confidence"] == 0.62
+    assert by_call["K1WHS"]["tentative"] is True
+    assert by_call["K1WHS"]["role"] == "id"
+    # channel_type takes precedence over subband
+    assert r2["channel_type"] == "simplex"
+    # unsafe audio_url and empty gist do not overwrite valid values
+    assert r2["audio_url"] == "http://192.168.1.50:8085/api/clips/rep-1.wav"
+    assert r2["gist"] == "Local ragchew about 6m opening"
 
 
 def test_validation_and_partial_rejection():

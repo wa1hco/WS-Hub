@@ -228,6 +228,7 @@ class BandActivity:
     mode: str
     bandwidth_hz: int | None = None
     channel: str = ""
+    channel_type: str = ""
     repeater: str = ""
     ctcss_hz: float | None = None
     snr_db: float | None = None
@@ -478,6 +479,13 @@ class SkimmerHub:
             act.bandwidth_hz = _opt_int(ev.get("bandwidth_hz"), lo=0)
         if "channel" in ev and ev.get("channel") is not None:
             act.channel = _trim(ev.get("channel"), _MAX_STR)
+        ch_type_raw = ev.get("channel_type")
+        if ch_type_raw is None:
+            ch_type_raw = ev.get("subband")
+        if ch_type_raw is not None:
+            ch_type = _trim(ch_type_raw, 32).lower()
+            if ch_type:
+                act.channel_type = ch_type
         if "repeater" in ev and ev.get("repeater") is not None:
             act.repeater = _trim(ev.get("repeater"), _MAX_STR)
         if "ctcss_hz" in ev and ev.get("ctcss_hz") is not None:
@@ -494,10 +502,35 @@ class SkimmerHub:
             url = safe_url(ev.get("listen_url"))
             if url:
                 act.listen_url = url
+        if "audio_url" in ev and ev.get("audio_url") is not None:
+            aurl = safe_url(ev.get("audio_url"))
+            if aurl:
+                act.audio_url = aurl
         if "transcript" in ev and ev.get("transcript") is not None:
-            act.transcript = _trim(ev.get("transcript"), _MAX_TRANSCRIPT)
+            tx = _trim(ev.get("transcript"), _MAX_TRANSCRIPT)
+            if tx:
+                act.transcript = tx
         if "gist" in ev and ev.get("gist") is not None:
-            act.gist = _trim(ev.get("gist"), _MAX_GIST)
+            gs = _trim(ev.get("gist"), _MAX_GIST)
+            if gs:
+                act.gist = gs
+        if "calls" in ev and isinstance(ev.get("calls"), list):
+            for item in ev["calls"]:
+                if len(act.calls) >= 16:
+                    break
+                raw_call = item.get("call") if isinstance(item, dict) else item
+                c = _trim(raw_call, 32).upper()
+                if not c:
+                    continue
+                if any(existing_c.get("call") == c for existing_c in act.calls):
+                    continue
+                act.calls.append({
+                    "call": c,
+                    "tentative": False,
+                    "confidence": None,
+                    "copies": None,
+                    "role": "unknown",
+                })
 
     def _handle_spot_locked(self, source_id: str, ev: dict, stamp: float) -> NativeSpot:
         call = _trim(ev.get("call"), 32).upper()
@@ -606,8 +639,6 @@ class SkimmerHub:
                     act.gist = gist
                 if audio_url:
                     act.audio_url = audio_url
-                    if not act.listen_url:
-                        act.listen_url = audio_url
 
         return spot
 
@@ -689,6 +720,7 @@ class SkimmerHub:
                     "mode": act.mode,
                     "bandwidth_hz": act.bandwidth_hz,
                     "channel": act.channel,
+                    "channel_type": act.channel_type,
                     "repeater": act.repeater,
                     "ctcss_hz": act.ctcss_hz,
                     "snr_db": act.snr_db,
@@ -698,7 +730,7 @@ class SkimmerHub:
                     "ended_ts": None if act.ended_ts is None else round(act.ended_ts, 3),
                     "duration_s": dur,
                     "age_s": age_s,
-                    "listen_url": act.listen_url or act.audio_url,
+                    "listen_url": act.listen_url,
                     "audio_url": act.audio_url,
                     "calls": [dict(c) for c in act.calls],
                     "transcript": act.transcript,

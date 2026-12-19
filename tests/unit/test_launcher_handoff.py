@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import builtins
 import io
+import gc
 import os
 import shutil
 import socket
@@ -406,6 +407,7 @@ class RaiseWindowDisplayTests(unittest.TestCase):
         old_display = os.environ.get("DISPLAY")
         os.environ["DISPLAY"] = display
         root = None
+        real_attributes = None
         try:
             if not _wait_xvfb(display, xvfb):
                 self.skipTest("display did not open")
@@ -459,10 +461,24 @@ class RaiseWindowDisplayTests(unittest.TestCase):
             self.assertIn(("-topmost", False), attr_calls)
         finally:
             if root is not None:
+                # Break the root.attributes -> _record_attributes -> real_attributes -> root
+                # reference cycle and collect the Tcl/Tk interpreter BEFORE stopping Xvfb.
+                # Otherwise Python 3.14 finalizes _tkinter.tkapp during interpreter shutdown
+                # after Xvfb is already gone, triggering libX11's fatal XIO error handler.
+                if real_attributes is not None:
+                    try:
+                        del root.attributes
+                    except Exception:
+                        pass
                 try:
                     root.destroy()
                 except Exception:
                     pass
+                if getattr(tk, "_default_root", None) is root:
+                    tk._default_root = None
+                root = None
+                real_attributes = None
+                gc.collect()
             if old_display is None:
                 os.environ.pop("DISPLAY", None)
             else:

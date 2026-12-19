@@ -102,13 +102,18 @@ an update; ended rows are retained for 15 minutes (capped at 200 rows).
 | `band` | string | Optional; derived from `freq_hz` if omitted |
 | `bandwidth_hz` | int | Optional channel bandwidth |
 | `channel` | string | Optional channel label (e.g. `"2m Calling"`) |
+| `channel_type` | string | Optional channel type (e.g. `"repeater"`, `"simplex"`, `"aprs"`); `subband` is accepted as an alias |
 | `repeater` | string | Optional repeater call/name |
 | `ctcss_hz` | float | Optional CTCSS tone in Hz |
 | `snr_db` | float | Optional SNR in dB |
 | `level` | float | Optional signal level |
 | `duration_s` | float | Optional duration in seconds |
 | `started_ts` | ts | Optional transmission start timestamp |
-| `listen_url` | string | Optional `http(s)://` live audio or clip link |
+| `listen_url` | string | Optional `http(s)://` live audio stream link (shown as **Listen**) |
+| `audio_url` | string | Optional `http(s)://` recorded clip link on `update`/`end` (e.g. 16 kHz WAV, shown as **Clip**) |
+| `transcript` | string | Optional speech/text transcript snippet on `update`/`end` (trimmed to 240 chars) |
+| `gist` | string | Optional short summary on `update`/`end` (trimmed to 160 chars) |
+| `calls` | list[string] | Optional list of callsigns heard on this key-up; merged with any linked `spot` events |
 
 ### `spot`
 

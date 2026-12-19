@@ -4087,6 +4087,7 @@ function renderBandActivity(rows) {
       ? '<span class="act-pill live">Live</span>'
       : `<span class="act-pill ended">${esc(age(r.age_s))}</span>`;
     const chLabel = [r.repeater || "", r.channel || ""].filter(Boolean).join(" · ") || "-";
+    const chType = r.channel_type ? `<span class="act-chtype">${esc(r.channel_type)}</span>` : "";
     const ctcss = r.ctcss_hz != null ? `<span class="act-ctcss">PL ${esc(String(r.ctcss_hz))}</span>` : "";
     const snr = r.snr_db != null ? (r.snr_db > 0 ? "+" : "") + Math.round(Number(r.snr_db)) + " dB" : "-";
     const callsHtml = (r.calls || []).length
@@ -4102,10 +4103,16 @@ function renderBandActivity(rows) {
       : '<span class="meta">—</span>';
     const text = r.gist || r.transcript || "";
     const fullText = [r.gist || "", r.transcript && r.transcript !== r.gist ? r.transcript : ""].filter(Boolean).join("\n");
-    const listen = safeHttpUrl(r.listen_url || r.audio_url);
-    const listenHtml = listen
-      ? `<a class="act-link" href="${escAttr(listen)}" target="_blank" rel="noopener noreferrer">Listen</a>`
-      : "-";
+    const listen = safeHttpUrl(r.listen_url);
+    const clip = safeHttpUrl(r.audio_url);
+    const audioLinks = [];
+    if (listen) {
+      audioLinks.push(`<a class="act-link" href="${escAttr(listen)}" target="_blank" rel="noopener noreferrer">Listen</a>`);
+    }
+    if (clip && clip !== listen) {
+      audioLinks.push(`<a class="act-link" href="${escAttr(clip)}" target="_blank" rel="noopener noreferrer">Clip</a>`);
+    }
+    const listenHtml = audioLinks.length ? audioLinks.join(' <span class="meta">·</span> ') : "-";
     const rowTip = [
       (r.source_name || r.source_id || "Skimmer") + (r.source_kind ? " (" + String(r.source_kind).toUpperCase() + ")" : ""),
       r.freq_mhz ? r.freq_mhz + " MHz " + (r.mode || "") : "",
@@ -4116,7 +4123,7 @@ function renderBandActivity(rows) {
       `<td>${esc(fmtBand(r.band || "-"))}</td>` +
       `<td class="num">${esc(r.freq_mhz || (r.freq_hz ? (r.freq_hz / 1e6).toFixed(4) : "-"))}</td>` +
       `<td>${esc(r.mode || "-")}</td>` +
-      `<td>${esc(chLabel)}${ctcss}</td>` +
+      `<td>${esc(chLabel)}${chType}${ctcss}</td>` +
       `<td class="num">${esc(snr)}</td>` +
       `<td class="num">${esc(fmtDur(r.duration_s))}</td>` +
       `<td>${callsHtml}</td>` +
