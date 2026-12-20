@@ -78,6 +78,10 @@ from wims.state import last_log as last_log_pref  # noqa: E402
 from wims.integrations.logsource import N1mmLogSource  # noqa: E402
 from wims.integrations.cluster.client import ClusterService  # noqa: E402
 from wims.integrations.cluster.skim import SkimFeed
+from wims.integrations.cluster.skimmer_launcher import (
+    SkimmerLaunchError,
+    SkimmerSupervisor,
+)
 from wims.integrations.cluster.skimmer_hub import (
     MAX_PAYLOAD_BYTES as SKIM_MAX_PAYLOAD_BYTES,
     SkimmerHub,
@@ -273,6 +277,10 @@ class LiveFleet:
         self.skim_pkts = 0
         # Native Skimmer Protocol v1 (CW, FM, SSB/Whisper HTTP JSON ingest).
         self._skimmer_hub = SkimmerHub()
+        # Per-PC skimmer launch manager + station roster (launch contract v1).
+        # Starts/stops receive-only skimmer processes only; never touches
+        # transmit, Enable TX, or inhibit. hub_url is set once HTTP is bound.
+        self._skimmer_launcher = SkimmerSupervisor(host=socket.gethostname())
         # Marks a grid that is impossible for the call, or that disagrees with
         # the log, CALL3.TXT or what the call sent earlier. Marks only: it never
         # blocks, never edits the log, and has nothing to do with transmit.
@@ -2351,6 +2359,56 @@ class LiveFleet:
             version=SERVER_VERSION,
         )
 
+    def station_roster(self, now: float | None = None) -> dict:
+        """GET /api/station/v1/roster: this PC's manifests and launched skimmers,
+        each instance linked to its live skim-v1 heartbeat when one matches."""
+        roster = self._skimmer_launcher.snapshot()
+        live_sources = {
+            s.get("source_id"): s for s in self._skimmer_hub.skimmers_snapshot(now)
+        }
+        for inst in roster["instances"]:
+            src = live_sources.get(inst.get("source_id"))
+            if src is None:
+                inst["heartbeat"] = None
+            else:
+                inst["heartbeat"] = {
+                    "online": bool(src.get("online")),
+                    "last_seen": src.get("last_seen"),
+                    "age_s": src.get("age_s"),
+                    "name": src.get("name"),
+                    "kind": src.get("kind"),
+                }
+        return roster
+
+    def station_skimmer_start(self, body) -> tuple[int, dict]:
+        """POST /api/station/v1/skimmers/start."""
+        if not isinstance(body, dict):
+            return 400, {"ok": False, "error": "body must be a JSON object"}
+        try:
+            inst = self._skimmer_launcher.start(
+                body.get("skimmer_id"), body.get("band"),
+                modes=body.get("modes"), source_id=body.get("source_id"),
+                station=body.get("station"), receiver=body.get("receiver"),
+                antenna=body.get("antenna"), center_hz=body.get("center_hz"),
+                span_lo_hz=body.get("span_lo_hz"), span_hi_hz=body.get("span_hi_hz"),
+            )
+        except SkimmerLaunchError as exc:
+            return exc.status, {"ok": False, "error": exc.message}
+        return 200, {"ok": True, "instance": inst}
+
+    def station_skimmer_stop(self, body) -> tuple[int, dict]:
+        """POST /api/station/v1/skimmers/stop."""
+        if not isinstance(body, dict):
+            return 400, {"ok": False, "error": "body must be a JSON object"}
+        key = body.get("instance_id") or body.get("source_id")
+        if not key:
+            return 400, {"ok": False, "error": "instance_id or source_id is required"}
+        try:
+            inst = self._skimmer_launcher.stop(key)
+        except SkimmerLaunchError as exc:
+            return exc.status, {"ok": False, "error": exc.message}
+        return 200, {"ok": True, "instance": inst}
+
     def ingest_skimmer_events(self, payload, now: float | None = None) -> tuple[int, dict]:
         """POST /api/skim/v1/events ingest. Strictly receive-only."""
         stamp = time.time() if now is None else float(now)
@@ -3430,6 +3488,13 @@ def start_ingest_watchdog(
     return w
 
 
+def _is_loopback_client(addr: str) -> bool:
+    a = (addr or "").strip().lower()
+    if a.startswith("::ffff:"):
+        a = a[len("::ffff:"):]
+    return a == "::1" or a.startswith("127.")
+
+
 def make_handler(live: LiveFleet, refresh: float):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):           # quiet
@@ -3554,6 +3619,10 @@ def make_handler(live: LiveFleet, refresh: float):
                 self._send_json(200, live.check_logs(start=False))
             elif path == "/api/skim/v1/hello":
                 self._send_json(200, live.skimmer_hello())
+            elif path == "/api/station/v1/roster":
+                live._skimmer_launcher.set_hub_url(
+                    f"http://127.0.0.1:{int(self.server.server_address[1])}")
+                self._send_json(200, live.station_roster())
             elif path == "/api/console/presence":
                 # Local pages only. A remote viewer does not show up here.
                 self._send_json(200, get_hub().presence(time.monotonic()))
@@ -3673,6 +3742,28 @@ def make_handler(live: LiveFleet, refresh: float):
                     self._send_json(400, {"ok": False, "error": "invalid JSON"})
                     return
                 status, resp = live.ingest_skimmer_events(body)
+                self._send_json(status, resp)
+                return
+            if path in ("/api/station/v1/skimmers/start", "/api/station/v1/skimmers/stop"):
+                # Launching programs on this PC: only callers on this PC.
+                # Remote view/control of another PC's roster is Phase 2.
+                if not _is_loopback_client(self.client_address[0]):
+                    if length:
+                        self.rfile.read(length)
+                    self._send_json(403, {"ok": False, "error": "local callers only"})
+                    return
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(400, {"ok": False, "error": "invalid JSON"})
+                    return
+                live._skimmer_launcher.set_hub_url(
+                    f"http://127.0.0.1:{int(self.server.server_address[1])}")
+                if path.endswith("/start"):
+                    status, resp = live.station_skimmer_start(body)
+                else:
+                    status, resp = live.station_skimmer_stop(body)
                 self._send_json(status, resp)
                 return
             raw = self.rfile.read(length) if length else b"{}"
@@ -4403,6 +4494,11 @@ def main() -> None:
     finally:
         try:
             live.stop_cluster()
+        except Exception:
+            pass
+        try:
+            # Skimmers WS Hub launched stop with it (stdin EOF + SIGTERM).
+            live._skimmer_launcher.stop_all()
         except Exception:
             pass
         try:
