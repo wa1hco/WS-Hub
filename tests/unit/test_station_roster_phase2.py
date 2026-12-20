@@ -4,34 +4,48 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """Unit tests for Phase 2 station roster, reconciliation, opt-in LAN remote
-cover, local-to-central skim-v1 event forwarding, and remote roster proxy."""
+cover, local-to-central skim-v1 event forwarding, and remote roster proxy.
+
+Pure standard library (unittest) so CI runs it with zero third-party deps.
+"""
 
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 import textwrap
 import threading
 import time
+import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
-import pytest
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
 
-from wims.integrations.cluster.skim_forwarder import HEADER_FORWARDED, SkimForwarder
-from wims.integrations.cluster.skimmer_launcher import SkimmerSupervisor
-from wims.integrations.cluster.station_roster import (
+from wims.integrations.cluster.skim_forwarder import HEADER_FORWARDED, SkimForwarder  # noqa: E402
+from wims.integrations.cluster.skimmer_launcher import SkimmerSupervisor  # noqa: E402
+from wims.integrations.cluster.station_roster import (  # noqa: E402
     StationRoster,
     default_roster_path,
     is_private_lan_ip,
 )
-from wims.server.app import LiveFleet, make_handler
+from wims.server.app import LiveFleet, make_handler  # noqa: E402
 
 
-def _write_fake_skimmer(tmp_path: Path, name: str = "fake_skim.py", *, exit_code: int | None = None, err_line: str = "") -> Path:
+def _write_fake_skimmer(
+    tmp_path: Path,
+    name: str = "fake_skim.py",
+    *,
+    exit_code: int | None = None,
+    err_line: str = "",
+) -> Path:
     script = tmp_path / name
     if exit_code is not None:
         code = textwrap.dedent(f"""            import sys
@@ -56,7 +70,16 @@ def _write_fake_skimmer(tmp_path: Path, name: str = "fake_skim.py", *, exit_code
     return script
 
 
-def _write_manifest(skimmers_dir: Path, manifest_id: str, script: Path, *, modes: list[str], bands: list[str], multi: bool = True, protocol: str = "skim-v1") -> Path:
+def _write_manifest(
+    skimmers_dir: Path,
+    manifest_id: str,
+    script: Path,
+    *,
+    modes: list[str],
+    bands: list[str],
+    multi: bool = True,
+    protocol: str = "skim-v1",
+) -> Path:
     skimmers_dir.mkdir(parents=True, exist_ok=True)
     m = {
         "v": 1,
@@ -74,7 +97,13 @@ def _write_manifest(skimmers_dir: Path, manifest_id: str, script: Path, *, modes
     return p
 
 
-def _http_json(url: str, *, method: str = "GET", body: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    body: dict | None = None,
+    headers: dict | None = None,
+) -> tuple[int, dict]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     hdrs = {"Accept": "application/json"}
     if data is not None:
@@ -102,234 +131,244 @@ def _start_test_server(live: LiveFleet) -> tuple[ThreadingHTTPServer, str, threa
     return srv, f"http://127.0.0.1:{port}", t
 
 
-class TestStationRosterPersistenceAndReconcile:
-    def test_persistence_save_and_reload(self, tmp_path: Path, monkeypatch):
-        roster_file = tmp_path / "station_roster.json"
-        monkeypatch.setenv("WIMS_STATION_ROSTER", str(roster_file))
-        assert default_roster_path() == roster_file
+class TestStationRosterPersistenceAndReconcile(unittest.TestCase):
+    def test_persistence_save_and_reload(self):
+        with tempfile.TemporaryDirectory() as td:
+            roster_file = Path(td) / "station_roster.json"
+            with mock.patch.dict(os.environ, {"WIMS_STATION_ROSTER": str(roster_file)}):
+                self.assertEqual(default_roster_path(), roster_file)
 
-        roster = StationRoster(roster_file)
-        snap = roster.update({
-            "allow_remote_control": True,
-            "central_hub_url": "http://192.168.1.50:8787/",
-            "slots": [
-                {
-                    "slot_id": "6m-main",
-                    "band": "6m",
-                    "station": "6m-A",
-                    "receiver": "flex://1234?daxiq=1",
-                    "antenna": "5el Yagi",
-                    "modes": ["CW", "FT8", "cw"],
-                    "enabled": True,
-                    "sample_rate_hz": 192000,
-                    "ui_port": 0,
-                }
-            ],
-        })
-        assert roster_file.exists()
-        assert snap["allow_remote_control"] is True
-        assert snap["central_hub_url"] == "http://192.168.1.50:8787"
-        assert len(snap["slots"]) == 1
-        assert snap["slots"][0]["modes"] == ["CW", "FT8"]
-
-        reloaded = StationRoster(roster_file)
-        rsnap = reloaded.snapshot()
-        assert rsnap["allow_remote_control"] is True
-        assert rsnap["central_hub_url"] == "http://192.168.1.50:8787"
-        assert rsnap["slots"][0]["slot_id"] == "6m-main"
-        assert rsnap["slots"][0]["sample_rate_hz"] == 192000
-        assert rsnap["slots"][0]["ui_port"] == 0
-
-        # Duplicate slot_id rejected
-        with pytest.raises(ValueError, match="duplicate slot_id"):
-            reloaded.update({
-                "slots": [
-                    {"slot_id": "dup", "band": "6m", "modes": ["CW"]},
-                    {"slot_id": "dup", "band": "2m", "modes": ["CW"]},
-                ]
-            })
-
-    def test_reconcile_matches_groups_stops_and_preserves_adhoc(self, tmp_path: Path):
-        skimmers_dir = tmp_path / "skimmers"
-        ok_script = _write_fake_skimmer(tmp_path, "ok_skim.py")
-        _write_manifest(skimmers_dir, "cw-skim", ok_script, modes=["CW"], bands=["6m", "2m"])
-        _write_manifest(skimmers_dir, "ws-skim", ok_script, modes=["FT8", "MSK144"], bands=["*"], protocol="wsjtx-udp")
-
-        sup = SkimmerSupervisor(skimmers_dir=skimmers_dir, host="shack1", hub_url="http://127.0.0.1:8787")
-        roster = StationRoster(tmp_path / "roster.json")
-        try:
-            # Start an ad-hoc manual instance first; reconcile must NEVER stop it.
-            manual = sup.start("cw-skim", "2m", source_id="manual-2m-cw")
-            assert manual["status"] == "running"
-
-            # Configure a slot wanting CW + FT8 + MSK144 on 6m.
-            # ws-skim handles both FT8 and MSK144 -> grouped into ONE ws-skim instance!
-            roster.update({
+            roster = StationRoster(roster_file)
+            snap = roster.update({
+                "allow_remote_control": True,
+                "central_hub_url": "http://192.168.1.50:8787/",
                 "slots": [
                     {
                         "slot_id": "6m-main",
                         "band": "6m",
                         "station": "6m-A",
-                        "modes": ["CW", "FT8", "MSK144"],
+                        "receiver": "flex://1234?daxiq=1",
+                        "antenna": "5el Yagi",
+                        "modes": ["CW", "FT8", "cw"],
                         "enabled": True,
+                        "sample_rate_hz": 192000,
+                        "ui_port": 0,
                     }
-                ]
+                ],
             })
-            r1 = roster.reconcile(sup)
-            assert len(r1["started"]) == 2
-            assert len(r1["stopped"]) == 0
-            assert len(r1["errors"]) == 0
-            by_sid = {i["source_id"]: i for i in r1["started"]}
-            assert "shack1-6m-main-cw-skim" in by_sid
-            assert "shack1-6m-main-ws-skim" in by_sid
-            assert by_sid["shack1-6m-main-ws-skim"]["modes"] == ["FT8", "MSK144"]
+            self.assertTrue(roster_file.exists())
+            self.assertTrue(snap["allow_remote_control"])
+            self.assertEqual(snap["central_hub_url"], "http://192.168.1.50:8787")
+            self.assertEqual(len(snap["slots"]), 1)
+            self.assertEqual(snap["slots"][0]["modes"], ["CW", "FT8"])
 
-            # Reconciling again with no changes is a no-op.
-            r2 = roster.reconcile(sup)
-            assert r2["started"] == []
-            assert r2["stopped"] == []
+            reloaded = StationRoster(roster_file)
+            rsnap = reloaded.snapshot()
+            self.assertTrue(rsnap["allow_remote_control"])
+            self.assertEqual(rsnap["central_hub_url"], "http://192.168.1.50:8787")
+            self.assertEqual(rsnap["slots"][0]["slot_id"], "6m-main")
+            self.assertEqual(rsnap["slots"][0]["sample_rate_hz"], 192000)
+            self.assertEqual(rsnap["slots"][0]["ui_port"], 0)
 
-            # Uncheck CW -> cw-skim stops, ws-skim stays running, manual stays running!
-            roster.update({
-                "slots": [
-                    {
-                        "slot_id": "6m-main",
-                        "band": "6m",
-                        "station": "6m-A",
-                        "modes": ["FT8", "MSK144"],
-                        "enabled": True,
-                    }
-                ]
-            })
-            r3 = roster.reconcile(sup)
-            assert [i["source_id"] for i in r3["stopped"]] == ["shack1-6m-main-cw-skim"]
-            assert r3["started"] == []
+            with self.assertRaisesRegex(ValueError, "duplicate slot_id"):
+                reloaded.update({
+                    "slots": [
+                        {"slot_id": "dup", "band": "6m", "modes": ["CW"]},
+                        {"slot_id": "dup", "band": "2m", "modes": ["CW"]},
+                    ]
+                })
 
-            # Disable the slot -> ws-skim stops, manual STILL running!
-            roster.update({
-                "slots": [
-                    {
-                        "slot_id": "6m-main",
-                        "band": "6m",
-                        "modes": ["FT8", "MSK144"],
-                        "enabled": False,
-                    }
-                ]
-            })
-            r4 = roster.reconcile(sup)
-            assert [i["source_id"] for i in r4["stopped"]] == ["shack1-6m-main-ws-skim"]
+    def test_reconcile_matches_groups_stops_and_preserves_adhoc(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            skimmers_dir = tmp_path / "skimmers"
+            ok_script = _write_fake_skimmer(tmp_path, "ok_skim.py")
+            _write_manifest(skimmers_dir, "cw-skim", ok_script, modes=["CW"], bands=["6m", "2m"])
+            _write_manifest(
+                skimmers_dir,
+                "ws-skim",
+                ok_script,
+                modes=["FT8", "MSK144"],
+                bands=["*"],
+                protocol="wsjtx-udp",
+            )
 
-            snap = sup.snapshot()
-            running_sids = {i["source_id"] for i in snap["instances"] if i["status"] == "running"}
-            assert running_sids == {"manual-2m-cw"}
-        finally:
-            sup.stop_all()
+            sup = SkimmerSupervisor(
+                skimmers_dir=skimmers_dir, host="shack1", hub_url="http://127.0.0.1:8787"
+            )
+            roster = StationRoster(tmp_path / "roster.json")
+            try:
+                manual = sup.start("cw-skim", "2m", source_id="manual-2m-cw")
+                self.assertEqual(manual["status"], "running")
 
-    def test_reconcile_skips_permanent_exit_78_no_restart_loop(self, tmp_path: Path):
-        skimmers_dir = tmp_path / "skimmers"
-        bad_script = _write_fake_skimmer(
-            tmp_path,
-            "bad_skim.py",
-            exit_code=78,
-            err_line="WS_HUB_ERROR: Flex max panadapters reached",
-        )
-        _write_manifest(skimmers_dir, "cw-skim", bad_script, modes=["CW"], bands=["6m"])
+                roster.update({
+                    "slots": [
+                        {
+                            "slot_id": "6m-main",
+                            "band": "6m",
+                            "station": "6m-A",
+                            "modes": ["CW", "FT8", "MSK144"],
+                            "enabled": True,
+                        }
+                    ]
+                })
+                r1 = roster.reconcile(sup)
+                self.assertEqual(len(r1["started"]), 2)
+                self.assertEqual(len(r1["stopped"]), 0)
+                self.assertEqual(len(r1["errors"]), 0)
+                by_sid = {i["source_id"]: i for i in r1["started"]}
+                self.assertIn("shack1-6m-main-cw-skim", by_sid)
+                self.assertIn("shack1-6m-main-ws-skim", by_sid)
+                self.assertEqual(by_sid["shack1-6m-main-ws-skim"]["modes"], ["FT8", "MSK144"])
 
-        sup = SkimmerSupervisor(skimmers_dir=skimmers_dir, host="shack1", hub_url="http://127.0.0.1:8787")
-        roster = StationRoster(tmp_path / "roster.json")
-        try:
-            roster.update({
-                "slots": [{"slot_id": "6m-main", "band": "6m", "modes": ["CW"], "enabled": True}]
-            })
-            r1 = roster.reconcile(sup)
-            assert len(r1["started"]) == 1
+                r2 = roster.reconcile(sup)
+                self.assertEqual(r2["started"], [])
+                self.assertEqual(r2["stopped"], [])
 
-            # Wait for child to exit with code 78
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                insts = sup.snapshot()["instances"]
-                if insts and insts[0]["status"] == "failed":
-                    break
-                time.sleep(0.05)
-            inst0 = sup.snapshot()["instances"][0]
-            assert inst0["status"] == "failed"
-            assert inst0["permanent_error"] is True
-            assert "Flex max panadapters" in (inst0["last_error"] or "")
+                roster.update({
+                    "slots": [
+                        {
+                            "slot_id": "6m-main",
+                            "band": "6m",
+                            "station": "6m-A",
+                            "modes": ["FT8", "MSK144"],
+                            "enabled": True,
+                        }
+                    ]
+                })
+                r3 = roster.reconcile(sup)
+                self.assertEqual([i["source_id"] for i in r3["stopped"]], ["shack1-6m-main-cw-skim"])
+                self.assertEqual(r3["started"], [])
 
-            # Second reconcile must NOT restart-loop it!
-            r2 = roster.reconcile(sup)
-            assert r2["started"] == []
-            assert len(r2["skipped_permanent_error"]) == 1
-            assert r2["skipped_permanent_error"][0]["source_id"] == "shack1-6m-main-cw-skim"
+                roster.update({
+                    "slots": [
+                        {
+                            "slot_id": "6m-main",
+                            "band": "6m",
+                            "modes": ["FT8", "MSK144"],
+                            "enabled": False,
+                        }
+                    ]
+                })
+                r4 = roster.reconcile(sup)
+                self.assertEqual([i["source_id"] for i in r4["stopped"]], ["shack1-6m-main-ws-skim"])
 
-            # Explicit clear_permanent_errors retries once
-            r3 = roster.reconcile(sup, clear_permanent_errors=True)
-            assert len(r3["started"]) == 1
-        finally:
-            sup.stop_all()
+                snap = sup.snapshot()
+                running_sids = {i["source_id"] for i in snap["instances"] if i["status"] == "running"}
+                self.assertEqual(running_sids, {"manual-2m-cw"})
+            finally:
+                sup.stop_all()
+
+    def test_reconcile_skips_permanent_exit_78_no_restart_loop(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            skimmers_dir = tmp_path / "skimmers"
+            bad_script = _write_fake_skimmer(
+                tmp_path,
+                "bad_skim.py",
+                exit_code=78,
+                err_line="WS_HUB_ERROR: Flex max panadapters reached",
+            )
+            _write_manifest(skimmers_dir, "cw-skim", bad_script, modes=["CW"], bands=["6m"])
+
+            sup = SkimmerSupervisor(
+                skimmers_dir=skimmers_dir, host="shack1", hub_url="http://127.0.0.1:8787"
+            )
+            roster = StationRoster(tmp_path / "roster.json")
+            try:
+                roster.update({
+                    "slots": [{"slot_id": "6m-main", "band": "6m", "modes": ["CW"], "enabled": True}]
+                })
+                r1 = roster.reconcile(sup)
+                self.assertEqual(len(r1["started"]), 1)
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    insts = sup.snapshot()["instances"]
+                    if insts and insts[0]["status"] == "failed":
+                        break
+                    time.sleep(0.05)
+                inst0 = sup.snapshot()["instances"][0]
+                self.assertEqual(inst0["status"], "failed")
+                self.assertTrue(inst0["permanent_error"])
+                self.assertIn("Flex max panadapters", inst0["last_error"] or "")
+
+                r2 = roster.reconcile(sup)
+                self.assertEqual(r2["started"], [])
+                self.assertEqual(len(r2["skipped_permanent_error"]), 1)
+                self.assertEqual(
+                    r2["skipped_permanent_error"][0]["source_id"], "shack1-6m-main-cw-skim"
+                )
+
+                r3 = roster.reconcile(sup, clear_permanent_errors=True)
+                self.assertEqual(len(r3["started"]), 1)
+            finally:
+                sup.stop_all()
 
 
-class TestRemoteControlGuard:
+class TestRemoteControlGuard(unittest.TestCase):
     def test_private_lan_ip_classifier(self):
-        for ok in ("127.0.0.1", "10.0.0.5", "172.16.4.2", "172.31.255.1", "192.168.1.50", "::1", "fc00::1", "fd12:3456::1", "fe80::1%eth0", "::ffff:192.168.1.10"):
-            assert is_private_lan_ip(ok) is True, ok
-        for bad in ("8.8.8.8", "1.1.1.1", "172.15.0.1", "172.32.0.1", "203.0.113.5", "2606:4700::1", "", "not-an-ip"):
-            assert is_private_lan_ip(bad) is False, bad
+        for ok in (
+            "127.0.0.1", "10.0.0.5", "172.16.4.2", "172.31.255.1", "192.168.1.50",
+            "::1", "fc00::1", "fd12:3456::1", "fe80::1%eth0", "::ffff:192.168.1.10",
+        ):
+            self.assertTrue(is_private_lan_ip(ok), ok)
+        for bad in (
+            "8.8.8.8", "1.1.1.1", "172.15.0.1", "172.32.0.1", "203.0.113.5",
+            "2606:4700::1", "", "not-an-ip",
+        ):
+            self.assertFalse(is_private_lan_ip(bad), bad)
 
     def test_station_control_allowed_rules(self):
         live = LiveFleet()
-        # Default: allow_remote_control is False
-        assert live.station_control_allowed("127.0.0.1") is True
-        assert live.station_control_allowed("::1") is True
-        assert live.station_control_allowed("192.168.1.42") is False
-        assert live.station_control_allowed("10.1.2.3") is False
-        assert live.station_control_allowed("8.8.8.8") is False
+        self.assertTrue(live.station_control_allowed("127.0.0.1"))
+        self.assertTrue(live.station_control_allowed("::1"))
+        self.assertFalse(live.station_control_allowed("192.168.1.42"))
+        self.assertFalse(live.station_control_allowed("10.1.2.3"))
+        self.assertFalse(live.station_control_allowed("8.8.8.8"))
 
-        # Enable LAN remote cover
         status, _ = live.station_slots_update({"allow_remote_control": True})
-        assert status == 200
-        assert live.station_control_allowed("127.0.0.1") is True
-        assert live.station_control_allowed("192.168.1.42") is True
-        assert live.station_control_allowed("10.1.2.3") is True
-        assert live.station_control_allowed("172.20.0.5") is True
-        # Public IP is ALWAYS rejected
-        assert live.station_control_allowed("8.8.8.8") is False
-        assert live.station_control_allowed("203.0.113.9") is False
+        self.assertEqual(status, 200)
+        self.assertTrue(live.station_control_allowed("127.0.0.1"))
+        self.assertTrue(live.station_control_allowed("192.168.1.42"))
+        self.assertTrue(live.station_control_allowed("10.1.2.3"))
+        self.assertTrue(live.station_control_allowed("172.20.0.5"))
+        self.assertFalse(live.station_control_allowed("8.8.8.8"))
+        self.assertFalse(live.station_control_allowed("203.0.113.9"))
 
-    def test_http_endpoints_enforce_remote_control_guard(self, monkeypatch):
+    def test_http_endpoints_enforce_remote_control_guard(self):
         live = LiveFleet()
         srv, base, _ = _start_test_server(live)
         try:
-            # Simulate a LAN peer IP calling PUT /api/station/v1/slots while allow_remote_control=False
             orig_allowed = live.station_control_allowed
 
-            # Patch Handler client_address via station_control_allowed check:
-            # First test via direct simulated client addresses on the HTTP handler
-            monkeypatch.setattr(live, "station_control_allowed", lambda _addr: orig_allowed("192.168.1.42"))
-            code, resp = _http_json(f"{base}/api/station/v1/slots", method="PUT", body={"slots": []})
-            assert code == 403
-            assert resp["ok"] is False
+            with mock.patch.object(
+                live, "station_control_allowed", side_effect=lambda _a: orig_allowed("192.168.1.42")
+            ):
+                code, resp = _http_json(f"{base}/api/station/v1/slots", method="PUT", body={"slots": []})
+                self.assertEqual(code, 403)
+                self.assertFalse(resp["ok"])
 
-            code, _ = _http_json(f"{base}/api/station/v1/slots/reconcile", method="POST", body={})
-            assert code == 403
+                code, _ = _http_json(f"{base}/api/station/v1/slots/reconcile", method="POST", body={})
+                self.assertEqual(code, 403)
 
-            # Now enable allow_remote_control on the server; 192.168.1.42 should be allowed (200)
-            live._station_roster.update({"allow_remote_control": True})
-            code, resp = _http_json(f"{base}/api/station/v1/slots", method="PUT", body={"slots": []})
-            assert code == 200
-            assert resp["ok"] is True
+                live._station_roster.update({"allow_remote_control": True})
+                code, resp = _http_json(f"{base}/api/station/v1/slots", method="PUT", body={"slots": []})
+                self.assertEqual(code, 200)
+                self.assertTrue(resp["ok"])
 
-            # Public IP 8.8.8.8 must STILL get 403 even with allow_remote_control=True
-            monkeypatch.setattr(live, "station_control_allowed", lambda _addr: orig_allowed("8.8.8.8"))
-            code, _ = _http_json(f"{base}/api/station/v1/slots", method="PUT", body={"slots": []})
-            assert code == 403
+            with mock.patch.object(
+                live, "station_control_allowed", side_effect=lambda _a: orig_allowed("8.8.8.8")
+            ):
+                code, _ = _http_json(f"{base}/api/station/v1/slots", method="PUT", body={"slots": []})
+                self.assertEqual(code, 403)
         finally:
             live._skim_forwarder.stop()
             srv.shutdown()
             srv.server_close()
 
 
-class TestSkimEventForwarding:
+class TestSkimEventForwarding(unittest.TestCase):
     def test_local_to_central_forwarding_and_loop_prevention(self):
         received: list[tuple[dict, str]] = []
         got_event = threading.Event()
@@ -358,38 +397,35 @@ class TestSkimEventForwarding:
         live = LiveFleet()
         srv, base, _ = _start_test_server(live)
         try:
-            # Configure central_hub_url via PUT /api/station/v1/slots
             code, resp = _http_json(
                 f"{base}/api/station/v1/slots",
                 method="PUT",
                 body={"central_hub_url": central_url},
             )
-            assert code == 200
-            assert resp["forwarder"]["enabled"] is True
+            self.assertEqual(code, 200)
+            self.assertTrue(resp["forwarder"]["enabled"])
 
             batch = {
                 "v": 1,
                 "source_id": "cw-1",
                 "events": [{"type": "heartbeat", "name": "CW Skim", "kind": "cw", "ts": time.time()}],
             }
-            # 1. Normal local event -> forwarded with X-WSHub-Forwarded: 1
             code, _ = _http_json(f"{base}/api/skim/v1/events", method="POST", body=batch)
-            assert code == 200
-            assert got_event.wait(timeout=3.0), "central exchange did not receive forwarded batch"
-            assert len(received) == 1
-            assert received[0][1] == "1"
-            assert received[0][0]["source_id"] == "cw-1"
+            self.assertEqual(code, 200)
+            self.assertTrue(got_event.wait(timeout=3.0), "central exchange did not receive forwarded batch")
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0][1], "1")
+            self.assertEqual(received[0][0]["source_id"], "cw-1")
 
-            # Wait briefly for forwarder counter update
             deadline = time.monotonic() + 2.0
+            roster = {}
             while time.monotonic() < deadline:
                 _, roster = _http_json(f"{base}/api/station/v1/roster")
                 if roster["forwarder"]["forwarded_count"] >= 1:
                     break
                 time.sleep(0.05)
-            assert roster["forwarder"]["forwarded_count"] == 1
+            self.assertEqual(roster["forwarder"]["forwarded_count"], 1)
 
-            # 2. Event arriving WITH X-WSHub-Forwarded: 1 -> accepted locally, NOT re-forwarded!
             got_event.clear()
             code, _ = _http_json(
                 f"{base}/api/skim/v1/events",
@@ -397,9 +433,9 @@ class TestSkimEventForwarding:
                 body=batch,
                 headers={HEADER_FORWARDED: "1"},
             )
-            assert code == 200
-            assert not got_event.wait(timeout=0.35), "forwarded event must not be re-forwarded"
-            assert len(received) == 1
+            self.assertEqual(code, 200)
+            self.assertFalse(got_event.wait(timeout=0.35), "forwarded event must not be re-forwarded")
+            self.assertEqual(len(received), 1)
         finally:
             live._skim_forwarder.stop()
             srv.shutdown()
@@ -410,27 +446,24 @@ class TestSkimEventForwarding:
     def test_forwarder_self_target_and_bounded_overflow(self):
         fwd = SkimForwarder(max_queue=3, timeout_s=0.2)
         try:
-            # Self-target on same loopback port must disable forwarding
             fwd.set_target("http://127.0.0.1:8787", local_port=8787)
             st = fwd.status()
-            assert st["enabled"] is False
-            assert "loop" in (st["last_error"] or "").lower()
+            self.assertFalse(st["enabled"])
+            self.assertIn("loop", (st["last_error"] or "").lower())
 
-            # Bounded overflow drops oldest without blocking
             fwd._enabled = True
             fwd._target_url = "http://127.0.0.1:1"
             fwd._stop_flag = False
             for i in range(5):
-                assert fwd.enqueue({"n": i}) is True
-            assert fwd.status()["dropped_count"] == 2
-            assert list(fwd._queue) == [{"n": 2}, {"n": 3}, {"n": 4}]
+                self.assertTrue(fwd.enqueue({"n": i}))
+            self.assertEqual(fwd.status()["dropped_count"], 2)
+            self.assertEqual(list(fwd._queue), [{"n": 2}, {"n": 3}, {"n": 4}])
         finally:
             fwd.stop()
 
 
-class TestRemoteRosterProxy:
+class TestRemoteRosterProxy(unittest.TestCase):
     def test_remote_proxy_ssrf_guard_and_happy_path(self):
-        # Mock private-LAN peer returning a roster JSON
         class MockPeer(BaseHTTPRequestHandler):
             def log_message(self, *_):
                 pass
@@ -456,36 +489,35 @@ class TestRemoteRosterProxy:
         live = LiveFleet()
         srv, base, _ = _start_test_server(live)
         try:
-            # Missing url -> 400
             code, _ = _http_json(f"{base}/api/station/v1/remote")
-            assert code == 400
+            self.assertEqual(code, 400)
 
-            # Bad scheme -> 400
             q = urllib.parse.urlencode({"url": "file:///etc/passwd"})
             code, _ = _http_json(f"{base}/api/station/v1/remote?{q}")
-            assert code == 400
+            self.assertEqual(code, 400)
 
-            # Userinfo in URL -> 400
             q = urllib.parse.urlencode({"url": "http://user:pass@127.0.0.1:8787"})
             code, _ = _http_json(f"{base}/api/station/v1/remote?{q}")
-            assert code == 400
+            self.assertEqual(code, 400)
 
-            # Public IP -> 403
             q = urllib.parse.urlencode({"url": "http://8.8.8.8:8787"})
             code, resp = _http_json(f"{base}/api/station/v1/remote?{q}")
-            assert code == 403
-            assert resp["ok"] is False
+            self.assertEqual(code, 403)
+            self.assertFalse(resp["ok"])
 
-            # Valid private-LAN / loopback peer -> 200
             q = urllib.parse.urlencode({"url": peer_url})
             code, resp = _http_json(f"{base}/api/station/v1/remote?{q}")
-            assert code == 200
-            assert resp["ok"] is True
-            assert resp["peer_url"] == peer_url
-            assert resp["roster"]["host"] == "peer-2m"
+            self.assertEqual(code, 200)
+            self.assertTrue(resp["ok"])
+            self.assertEqual(resp["peer_url"], peer_url)
+            self.assertEqual(resp["roster"]["host"], "peer-2m")
         finally:
             live._skim_forwarder.stop()
             srv.shutdown()
             srv.server_close()
             peer.shutdown()
             peer.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
