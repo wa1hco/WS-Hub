@@ -78,9 +78,21 @@ from wims.state import last_log as last_log_pref  # noqa: E402
 from wims.integrations.logsource import N1mmLogSource  # noqa: E402
 from wims.integrations.cluster.client import ClusterService  # noqa: E402
 from wims.integrations.cluster.skim import SkimFeed
+from urllib.parse import parse_qs, urlparse
 from wims.integrations.cluster.skimmer_launcher import (
     SkimmerLaunchError,
     SkimmerSupervisor,
+)
+from wims.integrations.cluster.skim_forwarder import (
+    HEADER_FORWARDED,
+    SkimForwarder,
+)
+from wims.integrations.cluster.station_roster import (
+    RemotePeerError,
+    StationRoster,
+    default_roster_path,
+    fetch_remote_roster,
+    is_private_lan_ip,
 )
 from wims.integrations.cluster.skimmer_hub import (
     MAX_PAYLOAD_BYTES as SKIM_MAX_PAYLOAD_BYTES,
@@ -277,10 +289,14 @@ class LiveFleet:
         self.skim_pkts = 0
         # Native Skimmer Protocol v1 (CW, FM, SSB/Whisper HTTP JSON ingest).
         self._skimmer_hub = SkimmerHub()
-        # Per-PC skimmer launch manager + station roster (launch contract v1).
+        # Per-PC skimmer launch manager + station roster (launch contract v1/v2).
         # Starts/stops receive-only skimmer processes only; never touches
         # transmit, Enable TX, or inhibit. hub_url is set once HTTP is bound.
         self._skimmer_launcher = SkimmerSupervisor(host=socket.gethostname())
+        # In-memory until main() attaches station_roster.json (tests stay off disk).
+        self._station_roster = StationRoster()
+        self._skim_forwarder = SkimForwarder()
+        self._http_port: int | None = None
         # Marks a grid that is impossible for the call, or that disagrees with
         # the log, CALL3.TXT or what the call sent earlier. Marks only: it never
         # blocks, never edits the log, and has nothing to do with transmit.
@@ -2359,9 +2375,28 @@ class LiveFleet:
             version=SERVER_VERSION,
         )
 
+    def attach_station_roster(self, path=None, *, local_port: int | None = None) -> None:
+        """Attach persistent station_roster.json and configure central forwarding."""
+        self._station_roster = StationRoster(
+            default_roster_path() if path is None else path
+        )
+        if local_port is not None:
+            self._http_port = int(local_port)
+        self._skim_forwarder.set_target(
+            self._station_roster.central_hub_url, local_port=self._http_port
+        )
+
+    def station_control_allowed(self, client_addr: str) -> bool:
+        """True if client_addr may start/stop skimmers or update station slots."""
+        if _is_loopback_client(client_addr):
+            return True
+        if self._station_roster.allow_remote_control and is_private_lan_ip(client_addr):
+            return True
+        return False
+
     def station_roster(self, now: float | None = None) -> dict:
-        """GET /api/station/v1/roster: this PC's manifests and launched skimmers,
-        each instance linked to its live skim-v1 heartbeat when one matches."""
+        """GET /api/station/v1/roster: this PC's manifests, slots, launched skimmers,
+        and forwarder status, each instance linked to its live skim-v1 heartbeat."""
         roster = self._skimmer_launcher.snapshot()
         live_sources = {
             s.get("source_id"): s for s in self._skimmer_hub.skimmers_snapshot(now)
@@ -2378,7 +2413,52 @@ class LiveFleet:
                     "name": src.get("name"),
                     "kind": src.get("kind"),
                 }
+        slot_snap = self._station_roster.snapshot()
+        roster["slots"] = slot_snap["slots"]
+        roster["allow_remote_control"] = slot_snap["allow_remote_control"]
+        roster["central_hub_url"] = slot_snap["central_hub_url"]
+        roster["forwarder"] = self._skim_forwarder.status()
         return roster
+
+    def station_slots_snapshot(self) -> dict:
+        """GET /api/station/v1/slots."""
+        return self._station_roster.snapshot()
+
+    def station_slots_update(self, body, *, local_port: int | None = None) -> tuple[int, dict]:
+        """PUT /api/station/v1/slots."""
+        if not isinstance(body, dict):
+            return 400, {"ok": False, "error": "body must be a JSON object"}
+        try:
+            snap = self._station_roster.update(body)
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        port = local_port if local_port is not None else self._http_port
+        self._skim_forwarder.set_target(snap["central_hub_url"], local_port=port)
+        resp: dict = {"ok": True, **snap, "forwarder": self._skim_forwarder.status()}
+        if body.get("reconcile"):
+            resp["reconcile"] = self._station_roster.reconcile(
+                self._skimmer_launcher,
+                clear_permanent_errors=bool(body.get("clear_permanent_errors")),
+            )
+        return 200, resp
+
+    def station_slots_reconcile(self, body=None) -> tuple[int, dict]:
+        """POST /api/station/v1/slots/reconcile."""
+        if body is not None and not isinstance(body, dict):
+            return 400, {"ok": False, "error": "body must be a JSON object"}
+        clear_perm = bool(body.get("clear_permanent_errors")) if isinstance(body, dict) else False
+        rec = self._station_roster.reconcile(
+            self._skimmer_launcher, clear_permanent_errors=clear_perm
+        )
+        return 200, {"ok": True, **rec}
+
+    def station_remote_roster(self, url: str) -> tuple[int, dict]:
+        """GET /api/station/v1/remote?url=... (private-LAN proxy)."""
+        try:
+            peer_url, data = fetch_remote_roster(url)
+        except RemotePeerError as exc:
+            return exc.status, {"ok": False, "error": exc.message}
+        return 200, {"ok": True, "peer_url": peer_url, "roster": data}
 
     def station_skimmer_start(self, body) -> tuple[int, dict]:
         """POST /api/station/v1/skimmers/start."""
@@ -2411,7 +2491,9 @@ class LiveFleet:
             return exc.status, {"ok": False, "error": exc.message}
         return 200, {"ok": True, "instance": inst}
 
-    def ingest_skimmer_events(self, payload, now: float | None = None) -> tuple[int, dict]:
+    def ingest_skimmer_events(
+        self, payload, now: float | None = None, *, forwarded: bool = False
+    ) -> tuple[int, dict]:
         """POST /api/skim/v1/events ingest. Strictly receive-only."""
         stamp = time.time() if now is None else float(now)
 
@@ -2423,7 +2505,10 @@ class LiveFleet:
                 except Exception:
                     pass
 
-        return self._skimmer_hub.ingest(payload, now=stamp, on_spot=_on_spot)
+        status, resp = self._skimmer_hub.ingest(payload, now=stamp, on_spot=_on_spot)
+        if status == 200 and not forwarded:
+            self._skim_forwarder.enqueue(payload)
+        return status, resp
 
     def _grid_text(self, grid: str | None) -> str:
         g = (grid or "").strip().upper()
@@ -3625,6 +3710,13 @@ def make_handler(live: LiveFleet, refresh: float):
                 live._skimmer_launcher.set_hub_url(
                     f"http://127.0.0.1:{int(self.server.server_address[1])}")
                 self._send_json(200, live.station_roster())
+            elif path == "/api/station/v1/slots":
+                self._send_json(200, {"ok": True, **live.station_slots_snapshot()})
+            elif path == "/api/station/v1/remote":
+                qs = parse_qs(urlparse(self.path).query)
+                peer_url = (qs.get("url") or [""])[0]
+                status, resp = live.station_remote_roster(peer_url)
+                self._send_json(status, resp)
             elif path == "/api/console/presence":
                 # Local pages only. A remote viewer does not show up here.
                 self._send_json(200, get_hub().presence(time.monotonic()))
@@ -3702,6 +3794,40 @@ def make_handler(live: LiveFleet, refresh: float):
 
             threading.Thread(target=_stop, name="wims-handover", daemon=True).start()
 
+        def do_PUT(self):
+            path = self.path.split("?", 1)[0]
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except (TypeError, ValueError):
+                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                return
+            if length < 0:
+                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                return
+            if path == "/api/station/v1/slots":
+                if not live.station_control_allowed(self.client_address[0]):
+                    if length:
+                        self.rfile.read(length)
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "local callers only (or enable LAN remote cover)"},
+                    )
+                    return
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(400, {"ok": False, "error": "invalid JSON"})
+                    return
+                port = int(self.server.server_address[1])
+                live._skimmer_launcher.set_hub_url(f"http://127.0.0.1:{port}")
+                status, resp = live.station_slots_update(body, local_port=port)
+                self._send_json(status, resp)
+                return
+            if length:
+                self.rfile.read(length)
+            self._send(404, "text/plain", b"not found")
+
         def do_POST(self):
             path = self.path.split("?", 1)[0]
             if path == "/shutdown":
@@ -3743,16 +3869,22 @@ def make_handler(live: LiveFleet, refresh: float):
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     self._send_json(400, {"ok": False, "error": "invalid JSON"})
                     return
-                status, resp = live.ingest_skimmer_events(body)
+                is_forwarded = (self.headers.get(HEADER_FORWARDED) or "").strip() == "1"
+                status, resp = live.ingest_skimmer_events(body, forwarded=is_forwarded)
                 self._send_json(status, resp)
                 return
-            if path in ("/api/station/v1/skimmers/start", "/api/station/v1/skimmers/stop"):
-                # Launching programs on this PC: only callers on this PC.
-                # Remote view/control of another PC's roster is Phase 2.
-                if not _is_loopback_client(self.client_address[0]):
+            if path in (
+                "/api/station/v1/skimmers/start",
+                "/api/station/v1/skimmers/stop",
+                "/api/station/v1/slots/reconcile",
+            ):
+                if not live.station_control_allowed(self.client_address[0]):
                     if length:
                         self.rfile.read(length)
-                    self._send_json(403, {"ok": False, "error": "local callers only"})
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "local callers only (or enable LAN remote cover)"},
+                    )
                     return
                 raw = self.rfile.read(length) if length else b"{}"
                 try:
@@ -3764,8 +3896,10 @@ def make_handler(live: LiveFleet, refresh: float):
                     f"http://127.0.0.1:{int(self.server.server_address[1])}")
                 if path.endswith("/start"):
                     status, resp = live.station_skimmer_start(body)
-                else:
+                elif path.endswith("/stop"):
                     status, resp = live.station_skimmer_stop(body)
+                else:
+                    status, resp = live.station_slots_reconcile(body)
                 self._send_json(status, resp)
                 return
             raw = self.rfile.read(length) if length else b"{}"
@@ -4254,6 +4388,7 @@ def main() -> None:
                      tx_controller=tx_controller,
                      enable_cq_freetext=args.enable_cq_freetext)
     live._heard = HeardGrids(heard_grids_path())
+    live.attach_station_roster(local_port=int(args.http_port))
     if args.seat_profile:
         live.set_seat_profile_path(args.seat_profile)
     else:
@@ -4501,6 +4636,10 @@ def main() -> None:
         try:
             # Skimmers WS Hub launched stop with it (stdin EOF + SIGTERM).
             live._skimmer_launcher.stop_all()
+        except Exception:
+            pass
+        try:
+            live._skim_forwarder.stop()
         except Exception:
             pass
         try:
