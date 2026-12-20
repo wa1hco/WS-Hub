@@ -1,0 +1,225 @@
+# WS Hub Skimmer Launch-Manager Contract v1
+
+How WS Hub on each PC finds, starts, supervises, and stops skimmers (CW-Skim,
+FM-Skim, WS-Skim, SSB and others), and the per-PC **Station Roster & Control**
+HTTP API that drives it.
+
+Status: **v1, Phase 1** (local launch and roster on the PC that owns the
+hardware). Companion to [WS Hub Skimmer Protocol v1](skimmer-api-v1.md), which
+covers how a running skimmer reports heartbeats, activity, and spots.
+
+- **Strictly receive-only.** Skimmers only listen and report. Nothing in this
+  contract keys a radio or touches transmit, Enable TX, or the inhibit path.
+- **Station identity comes from WS Hub Setup**, never from a skimmer. The
+  optional `WS_HUB_STATION` value is passed *by WS Hub* for display/labeling.
+- **Zero external dependencies.** Standard library, HTTP/1.1 + UTF-8 JSON.
+- **Operator experience:** the operator starts one WS Hub app per PC. From
+  there, choosing a mode for a band starts the matching skimmer, and turning it
+  off stops it. Nobody launches skimmers by hand or remembers flags.
+
+## 1. Architecture
+
+| Piece | Where it lives | Phase |
+|---|---|---|
+| **Per-PC station agent** (roster + launch manager + local ingest) | WS Hub on every PC. Owns that PC's radios/SDRs, bands, and modes. Skimmers always report to their **local** Hub at `http://127.0.0.1:<port>`, so nothing changes when a single station grows to several PCs. | 1 (this document) |
+| **Operate view & remote control** | Any screen can watch this PC's bands, several bands, or another PC's roster, and start/stop skimmers there. | 2 |
+| **Central info exchange** | Shared spots, activity, and the canonical contest worked-table, discovered through the existing `8788` beacon. A single-PC station fills this role itself. | later |
+
+Each slot is addressed by `(pc, band, station/antenna, mode)`, so several
+stations on one band, several bands on one PC, and several modes per band stay
+distinct.
+
+## 2. Drop-in manifests
+
+A skimmer installer drops one JSON file per skimmer:
+
+| OS | Location |
+|---|---|
+| Linux / macOS | `~/.local/share/ws-hub/skimmers/<id>.json` |
+| Windows | `%LOCALAPPDATA%\ws-hub\skimmers\<id>.json` |
+
+`WIMS_SKIMMERS_DIR` overrides the folder (testing only). WS Hub re-reads the
+folder on every roster request, so installing a skimmer needs no restart.
+
+Invalid files are ignored with a warning and listed in the roster's
+`manifest_errors` so Setup can show the problem; one bad file never stops the
+others.
+
+### Manifest schema
+
+```json
+{
+  "v": 1,
+  "id": "cw-skim",
+  "name": "CW-Skim",
+  "kind": "cw",
+  "modes": ["CW"],
+  "bands": ["6m", "2m", "1.25m", "70cm"],
+  "exec": ["cw-skim", "--headless"],
+  "supports_multi_instance": true,
+  "protocol": "skim-v1",
+  "cwd": null,
+  "env": {}
+}
+```
+
+| Field | Type | Rules |
+|---|---|---|
+| `v` | int | Must be `1` (defaults to 1 if omitted). |
+| `id` | string | Required. `[a-z0-9][a-z0-9_-]*`. The file must be named `<id>.json`. |
+| `name` | string | Display name (defaults to `id`). |
+| `kind` | string | `cw`, `fm`, `ws`, `ssb`, ... Used in generated `source_id`s (defaults to the first mode). |
+| `modes` | string[] | Modes this skimmer emits, e.g. `["CW"]`, `["FT8","FT4","MSK144"]`. |
+| `bands` | string[] | Bands it can skim, e.g. `["6m","2m"]`. Informational for the roster. |
+| `exec` | string[] | Required, non-empty list of non-empty strings: program plus fixed arguments. Run directly, never through a shell. |
+| `supports_multi_instance` | bool | `true` if several copies may run at once (e.g. one per band). Default `false`. |
+| `protocol` | string | `"skim-v1"` (HTTP JSON, see skimmer-api-v1) or `"wsjtx-udp"` (WS-Skim's WSJT-X UDP feed). Default `"skim-v1"`. |
+| `cwd` | string | Optional working directory. |
+| `env` | object | Optional extra environment variables (string values). `WS_HUB_*` values set by WS Hub always win. |
+
+## 3. Headless launch
+
+WS Hub starts `exec` with stdin connected to a pipe, stdout discarded, and
+stderr captured (the last lines appear as `stderr_tail` in the roster). On
+Windows the child gets its own process group so it can receive
+`CTRL_BREAK_EVENT`.
+
+| Variable | Always set | Meaning |
+|---|---|---|
+| `WS_HUB_URL` | yes | Local Hub base URL, e.g. `http://127.0.0.1:8787`. Always this PC. |
+| `WS_HUB_SOURCE_ID` | yes | The `source_id` the skimmer must use in its events. Generated as `<host>-<band>-<kind>-<slot>` when the caller does not supply one. |
+| `WS_HUB_BAND` | yes | Band name, e.g. `6m`, `2m`. |
+| `WS_HUB_MODES` | yes | Comma-separated modes, e.g. `CW` or `FT8,FT4`. Defaults to the manifest's `modes`. |
+| `WS_HUB_HEADLESS` | yes | `1`: run without opening windows. |
+| `WS_HUB_SKIMMER_ID` | yes | The manifest `id`. |
+| `WS_HUB_CENTER_HZ` | optional | Suggested receiver center frequency. |
+| `WS_HUB_SPAN_LO_HZ` / `WS_HUB_SPAN_HI_HZ` | optional | Suggested RF span to skim. On VHF/UHF, CW may spread into the SSB segment, so spans should cover the whole weak-signal + SSB portion of the band. |
+| `WS_HUB_RECEIVER` | optional | Receiver/SDR label for this slot. |
+| `WS_HUB_ANTENNA` | optional | Antenna label for this slot. |
+| `WS_HUB_STATION` | optional | Station label chosen in WS Hub (never supplied by the skimmer). |
+
+Optional variables are absent when not requested. A skimmer started by hand
+(no `WS_HUB_HEADLESS`) may keep its normal window and discovery behavior.
+
+## 4. Health
+
+- **`skim-v1` skimmers** post a `heartbeat` to `POST /api/skim/v1/events`
+  within **5 seconds** of starting, then every **15–30 seconds**, using
+  `WS_HUB_SOURCE_ID`. The roster links each launched instance to that source's
+  live status (`heartbeat.online`, `age_s`).
+- **`wsjtx-udp` skimmers** (WS-Skim) are tracked by their WSJT-X UDP
+  heartbeats on the existing multicast feed.
+
+A launched process that exits on its own shows `status: "exited"` with its
+`returncode`.
+
+## 5. Clean shutdown
+
+WS Hub asks a skimmer to stop by:
+
+1. closing the child's **stdin pipe** (stdin EOF), and
+2. sending **`SIGTERM`** (Linux/macOS) or **`CTRL_BREAK_EVENT`** (Windows).
+   `SIGINT` is also acceptable for a skimmer to treat as "stop".
+
+The skimmer should treat either signal as "stop now": post
+`{"type": "source_offline"}` for its `source_id` (skim-v1), release its SDR or
+audio device, and **exit 0 within about 3 seconds**. If it is still running
+after the timeout (default 3 s), WS Hub kills it.
+
+When WS Hub itself exits, it stops every skimmer it launched the same way, so
+no skimmer is left holding an SDR.
+
+## 6. Station Roster & Control API (local, this PC)
+
+### `GET /api/station/v1/roster`
+
+```json
+{
+  "v": 1,
+  "host": "shack-pc",
+  "hub_url": "http://127.0.0.1:8787",
+  "skimmers_dir": "/home/op/.local/share/ws-hub/skimmers",
+  "manifests": [ { "id": "cw-skim", "name": "CW-Skim", "modes": ["CW"], "...": "..." } ],
+  "manifest_errors": [ { "file": "broken.json", "error": "invalid JSON: ..." } ],
+  "instances": [
+    {
+      "instance_id": "cw-skim-1",
+      "skimmer_id": "cw-skim",
+      "source_id": "shack-pc-6m-cw-1",
+      "band": "6m",
+      "modes": ["CW"],
+      "protocol": "skim-v1",
+      "station": null,
+      "receiver": "RSPduo tuner A",
+      "antenna": null,
+      "center_hz": null,
+      "span_lo_hz": 50030000,
+      "span_hi_hz": 50150000,
+      "pid": 12345,
+      "status": "running",
+      "returncode": null,
+      "started_ts": 1797730000.123,
+      "stopped_ts": null,
+      "stop_reason": null,
+      "stderr_tail": "",
+      "heartbeat": { "online": true, "last_seen": 1797730012.0, "age_s": 4, "name": "CW-Skim", "kind": "cw" }
+    }
+  ]
+}
+```
+
+`status` is `running`, `stopped` (WS Hub stopped it), or `exited` (it ended
+on its own). `heartbeat` is `null` until the source has reported.
+
+### `POST /api/station/v1/skimmers/start`
+
+```json
+{
+  "skimmer_id": "cw-skim",
+  "band": "6m",
+  "modes": ["CW"],
+  "source_id": null,
+  "station": null,
+  "receiver": "RSPduo tuner A",
+  "antenna": null,
+  "center_hz": null,
+  "span_lo_hz": 50030000,
+  "span_hi_hz": 50150000
+}
+```
+
+Only `skimmer_id` and `band` are required.
+
+- **200** `{ "ok": true, "instance": { ... } }`
+- **400** invalid input (missing `skimmer_id`/`band`, bad types, bad span, malformed JSON)
+- **403** caller is not on this PC
+- **404** unknown `skimmer_id`, or its manifest is invalid
+- **409** the skimmer is already running and `supports_multi_instance` is `false`; the requested `source_id` is already running; or WS Hub is shutting down
+- **500** the program could not be started (e.g. not installed)
+
+### `POST /api/station/v1/skimmers/stop`
+
+```json
+{ "instance_id": "cw-skim-1" }
+```
+
+or `{ "source_id": "shack-pc-6m-cw-1" }`.
+
+- **200** `{ "ok": true, "instance": { ... } }` (already-finished instances are returned as they are)
+- **400** neither `instance_id` nor `source_id` given, or malformed JSON
+- **403** caller is not on this PC
+- **404** no such instance
+
+Start and stop accept requests only from the same PC (loopback) in Phase 1.
+Controlling another PC's skimmers is part of the Phase 2 remote view/control.
+
+## 7. Checklist for a skimmer
+
+1. Install `<id>.json` in the drop-in folder.
+2. When `WS_HUB_HEADLESS=1`, run without windows and report to `WS_HUB_URL`
+   with `source_id = WS_HUB_SOURCE_ID`.
+3. Heartbeat within 5 s, then every 15–30 s.
+4. On stdin EOF, `SIGTERM`/`SIGINT`, or `CTRL_BREAK_EVENT`: post
+   `source_offline`, release the receiver, exit 0 within ~3 s.
+5. Never transmit, never key the radio, never report station callsign or grid
+   as identity.
