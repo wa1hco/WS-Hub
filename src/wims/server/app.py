@@ -2391,6 +2391,8 @@ class LiveFleet:
                 station=body.get("station"), receiver=body.get("receiver"),
                 antenna=body.get("antenna"), center_hz=body.get("center_hz"),
                 span_lo_hz=body.get("span_lo_hz"), span_hi_hz=body.get("span_hi_hz"),
+                ui_port=body.get("ui_port"), sample_rate_hz=body.get("sample_rate_hz"),
+                udp_addr=body.get("udp_addr"), receiver_opts=body.get("receiver_opts"),
             )
         except SkimmerLaunchError as exc:
             return exc.status, {"ok": False, "error": exc.message}

@@ -70,7 +70,7 @@ others.
 | `name` | string | Display name (defaults to `id`). |
 | `kind` | string | `cw`, `fm`, `ws`, `ssb`, ... Used in generated `source_id`s (defaults to the first mode). |
 | `modes` | string[] | Modes this skimmer emits, e.g. `["CW"]`, `["FT8","FT4","MSK144"]`. |
-| `bands` | string[] | Bands it can skim, e.g. `["6m","2m"]`. Informational for the roster. |
+| `bands` | string[] | Bands it can skim, e.g. `["6m","2m"]`, or `["*"]` for all bands (WS-Skim covers HF through 70 cm). `"*"` must be the only entry; mixing it with named bands makes the manifest invalid. Informational for the roster. |
 | `exec` | string[] | Required, non-empty list of non-empty strings: program plus fixed arguments. Run directly, never through a shell. |
 | `supports_multi_instance` | bool | `true` if several copies may run at once (e.g. one per band). Default `false`. |
 | `protocol` | string | `"skim-v1"` (HTTP JSON, see skimmer-api-v1) or `"wsjtx-udp"` (WS-Skim's WSJT-X UDP feed). Default `"skim-v1"`. |
@@ -94,12 +94,33 @@ Windows the child gets its own process group so it can receive
 | `WS_HUB_SKIMMER_ID` | yes | The manifest `id`. |
 | `WS_HUB_CENTER_HZ` | optional | Suggested receiver center frequency. |
 | `WS_HUB_SPAN_LO_HZ` / `WS_HUB_SPAN_HI_HZ` | optional | Suggested RF span to skim. On VHF/UHF, CW may spread into the SSB segment, so spans should cover the whole weak-signal + SSB portion of the band. |
-| `WS_HUB_RECEIVER` | optional | Receiver/SDR label for this slot. |
+| `WS_HUB_RECEIVER` | optional | Opaque receiver string for this slot: a friendly label (e.g. `RSPduo tuner A`) or a structured device locator/URI the skimmer understands, e.g. `soapy:driver=sdrplay,mode=ST,serial=...`, `flex://<serial>?daxiq=2`, `b210://serial=...`, `sdrconnect:ws://127.0.0.1:5454`. WS Hub passes it through unchanged. |
+| `WS_HUB_RECEIVER_OPTS` | optional | Extra receiver settings as a compact JSON object, e.g. `{"daxiq":2}`. |
+| `WS_HUB_SAMPLE_RATE_HZ` | optional | Receiver sample rate in Hz. |
+| `WS_HUB_UI_PORT` | optional | Local HTTP port the skimmer should serve its own UI/audio on. `0` means pick a free (ephemeral) port. |
+| `WS_HUB_UDP_ADDR` | optional | WSJT-X UDP multicast group and port for `wsjtx-udp` skimmers, e.g. `224.0.0.73:2237` (the default when omitted). |
 | `WS_HUB_ANTENNA` | optional | Antenna label for this slot. |
 | `WS_HUB_STATION` | optional | Station label chosen in WS Hub (never supplied by the skimmer). |
 
 Optional variables are absent when not requested. A skimmer started by hand
 (no `WS_HUB_HEADLESS`) may keep its normal window and discovery behavior.
+
+### Headless rules
+
+- **Own UI/audio ports.** A multi-instance skimmer that serves its own HTTP
+  UI, live audio (`listen_url`), or recorded clips (`audio_url`), such as
+  FM-Skim, should, under `WS_HUB_HEADLESS=1`, bind the port in
+  `WS_HUB_UI_PORT`, or an ephemeral port (`0`) when `WS_HUB_UI_PORT` is
+  omitted. It then advertises the actual bound `ui_url` / `listen_url` /
+  `audio_url` in its `heartbeat` and `activity` events, so several instances
+  on one PC (e.g. 2 m + 70 cm) never collide on a fixed port.
+- **WSJT-X UDP `id`.** A `wsjtx-udp` skimmer (WS-Skim) that WS Hub launched
+  sets its WSJT-X UDP `id` field directly to `WS_HUB_SOURCE_ID`, so each
+  instance (e.g. two antennas on 6 m) maps 1:1 to its roster slot.
+- **Hub owns UI and external reporting.** Under `WS_HUB_HEADLESS=1`, skimmers
+  disable their standalone external reporting (e.g. PSKReporter or DX cluster
+  uploaders) and standalone click-to-work / WSJT-X launching, so WS Hub owns
+  the UI and any external reporting and spots are not duplicated.
 
 ## 4. Health
 
@@ -110,8 +131,18 @@ Optional variables are absent when not requested. A skimmer started by hand
 - **`wsjtx-udp` skimmers** (WS-Skim) are tracked by their WSJT-X UDP
   heartbeats on the existing multicast feed.
 
-A launched process that exits on its own shows `status: "exited"` with its
-`returncode`.
+A launched process that ends on its own is reported by its exit code:
+
+| Exit code | Roster `status` | `permanent_error` | Meaning |
+|---|---|---|---|
+| `0` | `exited` | `false` | Clean exit. |
+| `78` (`EX_CONFIG`) | `failed` | `true` | Permanent configuration or hardware error (e.g. Flex max panadapters reached). Retrying will not help; Setup shows `last_error` in plain language, and future supervision must not restart it in a loop. |
+| any other non-zero | `exited` | `false` | Transient crash; may be retried later. |
+
+A skimmer may also write a line `WS_HUB_ERROR: <plain-language reason>` to
+stderr. WS Hub keeps the most recent such reason (without the prefix, at most
+240 characters) as `last_error` on the instance. A skimmer WS Hub stopped
+itself shows `status: "stopped"`.
 
 ## 5. Clean shutdown
 
@@ -162,14 +193,21 @@ no skimmer is left holding an SDR.
       "stopped_ts": null,
       "stop_reason": null,
       "stderr_tail": "",
+      "ui_port": null,
+      "sample_rate_hz": null,
+      "udp_addr": null,
+      "receiver_opts": null,
+      "permanent_error": false,
+      "last_error": "",
       "heartbeat": { "online": true, "last_seen": 1797730012.0, "age_s": 4, "name": "CW-Skim", "kind": "cw" }
     }
   ]
 }
 ```
 
-`status` is `running`, `stopped` (WS Hub stopped it), or `exited` (it ended
-on its own). `heartbeat` is `null` until the source has reported.
+`status` is `running`, `stopped` (WS Hub stopped it), `exited` (it ended on
+its own), or `failed` (it exited with `78`, a permanent config/hardware
+error; see section 4). `heartbeat` is `null` until the source has reported.
 
 ### `POST /api/station/v1/skimmers/start`
 
@@ -184,14 +222,26 @@ on its own). `heartbeat` is `null` until the source has reported.
   "antenna": null,
   "center_hz": null,
   "span_lo_hz": 50030000,
-  "span_hi_hz": 50150000
+  "span_hi_hz": 50150000,
+  "ui_port": null,
+  "sample_rate_hz": null,
+  "udp_addr": null,
+  "receiver_opts": null
 }
 ```
 
-Only `skimmer_id` and `band` are required.
+Only `skimmer_id` and `band` are required. Optional extras:
+
+| Field | Rules | Passed as |
+|---|---|---|
+| `ui_port` | whole number >= 0 (`0` = ephemeral) | `WS_HUB_UI_PORT` |
+| `sample_rate_hz` | whole number > 0 | `WS_HUB_SAMPLE_RATE_HZ` |
+| `udp_addr` | non-empty string, e.g. `224.0.0.73:2237` | `WS_HUB_UDP_ADDR` |
+| `receiver_opts` | JSON object (anything else is 400) | `WS_HUB_RECEIVER_OPTS`, compact JSON |
 
 - **200** `{ "ok": true, "instance": { ... } }`
-- **400** invalid input (missing `skimmer_id`/`band`, bad types, bad span, malformed JSON)
+- **400** invalid input (missing `skimmer_id`/`band`, bad types, bad span, bad `ui_port`/
+  `sample_rate_hz`/`udp_addr`/`receiver_opts`, malformed JSON)
 - **403** caller is not on this PC
 - **404** unknown `skimmer_id`, or its manifest is invalid
 - **409** the skimmer is already running and `supports_multi_instance` is `false`; the requested `source_id` is already running; or WS Hub is shutting down
@@ -221,5 +271,8 @@ Controlling another PC's skimmers is part of the Phase 2 remote view/control.
 3. Heartbeat within 5 s, then every 15–30 s.
 4. On stdin EOF, `SIGTERM`/`SIGINT`, or `CTRL_BREAK_EVENT`: post
    `source_offline`, release the receiver, exit 0 within ~3 s.
-5. Never transmit, never key the radio, never report station callsign or grid
+5. Exit `0` on a clean stop, `78` on a permanent config/hardware error
+   (optionally with `WS_HUB_ERROR: <reason>` on stderr), other non-zero on a
+   transient failure.
+6. Never transmit, never key the radio, never report station callsign or grid
    as identity.
