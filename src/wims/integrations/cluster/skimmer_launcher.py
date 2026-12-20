@@ -40,6 +40,12 @@ _SOURCE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 DEFAULT_STOP_TIMEOUT_S = 3.0
 # Bounded history of finished instances kept in the roster.
 MAX_FINISHED_INSTANCES = 50
+# Exit-code contract: 0 = clean, EX_CONFIG (78) = permanent config/hardware
+# error (do not restart), any other non-zero = transient crash.
+EX_CONFIG = 78
+ERROR_PREFIX = "WS_HUB_ERROR:"
+MAX_LAST_ERROR_CHARS = 240
+ALL_BANDS = "*"
 
 
 class SkimmerLaunchError(Exception):
@@ -149,6 +155,9 @@ def validate_manifest(data, *, filename: str = "", path: str = ""):
     bands, err = _str_list(data.get("bands"), "bands")
     if err:
         return None, err
+    bands = [b.strip() for b in (bands or [])]
+    if ALL_BANDS in bands and len(bands) > 1:
+        return None, 'bands: "*" (all bands) must be the only entry'
     multi = data.get("supports_multi_instance", False)
     if not isinstance(multi, bool):
         return None, "supports_multi_instance must be true or false"
@@ -230,6 +239,45 @@ def _opt_str(value, name: str) -> str | None:
     return value or None
 
 
+def _opt_int(value, name: str, *, minimum: int) -> int | None:
+    """Optional whole number >= minimum (ints, integral floats, or digit strings)."""
+    if value is None or value == "":
+        return None
+    bad = SkimmerLaunchError(400, f"{name} must be a whole number >= {minimum}")
+    if isinstance(value, bool):
+        raise bad
+    if isinstance(value, int):
+        n = value
+    elif isinstance(value, float):
+        if not value.is_integer():
+            raise bad
+        n = int(value)
+    elif isinstance(value, str):
+        try:
+            n = int(value.strip())
+        except ValueError:
+            raise bad from None
+    else:
+        raise bad
+    if n < minimum:
+        raise bad
+    return n
+
+
+def _opt_receiver_opts(value) -> dict | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise SkimmerLaunchError(400, "receiver_opts must be a JSON object")
+    if not all(isinstance(k, str) for k in value):
+        raise SkimmerLaunchError(400, "receiver_opts keys must be strings")
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError):
+        raise SkimmerLaunchError(400, "receiver_opts must contain only JSON values") from None
+    return dict(value)
+
+
 def _opt_hz(value, name: str) -> int | None:
     if value is None or value == "":
         return None
@@ -267,6 +315,13 @@ class SkimmerInstance:
     stopped_ts: float | None = None
     stop_reason: str | None = None
     stderr_tail: str = ""
+    ui_port: int | None = None
+    sample_rate_hz: int | None = None
+    udp_addr: str | None = None
+    receiver_opts: dict | None = None
+    permanent_error: bool = False
+    last_error: str = ""
+    stderr_thread: threading.Thread | None = field(default=None, repr=False, compare=False)
     proc: subprocess.Popen | None = field(default=None, repr=False, compare=False)
     stderr_buf: bytearray = field(default_factory=bytearray, repr=False, compare=False)
 
@@ -291,6 +346,12 @@ class SkimmerInstance:
             "stopped_ts": round(self.stopped_ts, 3) if self.stopped_ts else None,
             "stop_reason": self.stop_reason,
             "stderr_tail": self.stderr_tail,
+            "ui_port": self.ui_port,
+            "sample_rate_hz": self.sample_rate_hz,
+            "udp_addr": self.udp_addr,
+            "receiver_opts": dict(self.receiver_opts) if self.receiver_opts is not None else None,
+            "permanent_error": self.permanent_error,
+            "last_error": self.last_error,
         }
 
 
@@ -342,10 +403,16 @@ class SkimmerSupervisor:
                 continue
             rc = inst.proc.poll()
             if rc is not None:
-                inst.status = "exited"
+                self._finish_stderr(inst)
+                if rc == EX_CONFIG:
+                    inst.status = "failed"
+                    inst.permanent_error = True
+                    inst.stop_reason = inst.stop_reason or "permanent_error"
+                else:
+                    inst.status = "exited"
+                    inst.stop_reason = inst.stop_reason or "exited"
                 inst.returncode = rc
                 inst.stopped_ts = time.time()
-                inst.stop_reason = inst.stop_reason or "exited"
                 self._close_pipes(inst)
         finished = [i for i in self._instances.values() if i.status != "running"]
         if len(finished) > MAX_FINISHED_INSTANCES:
@@ -388,13 +455,27 @@ class SkimmerSupervisor:
                 if len(inst.stderr_buf) > 8192:
                     del inst.stderr_buf[:-4096]
                 inst.stderr_tail = bytes(inst.stderr_buf[-2000:]).decode("utf-8", "replace")
+                line = chunk.decode("utf-8", "replace").strip()
+                if line.startswith(ERROR_PREFIX):
+                    reason = line[len(ERROR_PREFIX):].strip()
+                    if reason:
+                        inst.last_error = reason[:MAX_LAST_ERROR_CHARS]
         except (OSError, ValueError):
             pass
+
+    @staticmethod
+    def _finish_stderr(inst: SkimmerInstance) -> None:
+        """Give the stderr reader a moment to finish after the child exited,
+        so stderr_tail and last_error are complete in the snapshot."""
+        t = inst.stderr_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.0)
 
     # -- lifecycle -------------------------------------------------------
     def start(self, skimmer_id, band, *, modes=None, source_id=None, station=None,
               receiver=None, antenna=None, center_hz=None, span_lo_hz=None,
-              span_hi_hz=None) -> dict:
+              span_hi_hz=None, ui_port=None, sample_rate_hz=None, udp_addr=None,
+              receiver_opts=None) -> dict:
         """Launch one skimmer instance and return its roster record.
 
         Raises SkimmerLaunchError (400 / 404 / 409 / 500).
@@ -425,6 +506,15 @@ class SkimmerSupervisor:
         hi = _opt_hz(span_hi_hz, "span_hi_hz")
         if lo is not None and hi is not None and lo >= hi:
             raise SkimmerLaunchError(400, "span_lo_hz must be below span_hi_hz")
+        ui_port = _opt_int(ui_port, "ui_port", minimum=0)
+        sample_rate = _opt_int(sample_rate_hz, "sample_rate_hz", minimum=1)
+        if udp_addr is not None:
+            if not isinstance(udp_addr, str):
+                raise SkimmerLaunchError(400, "udp_addr must be a string")
+            udp_addr = udp_addr.strip()
+            if not udp_addr:
+                raise SkimmerLaunchError(400, "udp_addr must not be empty")
+        opts = _opt_receiver_opts(receiver_opts)
 
         with self._lock:
             if self._closed:
@@ -472,9 +562,14 @@ class SkimmerSupervisor:
                 ("WS_HUB_CENTER_HZ", center), ("WS_HUB_SPAN_LO_HZ", lo),
                 ("WS_HUB_SPAN_HI_HZ", hi), ("WS_HUB_RECEIVER", receiver),
                 ("WS_HUB_ANTENNA", antenna), ("WS_HUB_STATION", station),
+                ("WS_HUB_UI_PORT", ui_port), ("WS_HUB_SAMPLE_RATE_HZ", sample_rate),
+                ("WS_HUB_UDP_ADDR", udp_addr),
             ):
                 if val is not None:
                     env[key] = str(val)
+            if opts is not None:
+                env["WS_HUB_RECEIVER_OPTS"] = json.dumps(
+                    opts, separators=(",", ":"), sort_keys=True)
 
             kwargs: dict = {}
             if sys.platform.startswith("win"):
@@ -507,15 +602,20 @@ class SkimmerSupervisor:
                 center_hz=center,
                 span_lo_hz=lo,
                 span_hi_hz=hi,
+                ui_port=ui_port,
+                sample_rate_hz=sample_rate,
+                udp_addr=udp_addr,
+                receiver_opts=opts,
                 pid=proc.pid,
                 started_ts=time.time(),
                 proc=proc,
             )
             self._instances[inst.instance_id] = inst
-            threading.Thread(
+            inst.stderr_thread = threading.Thread(
                 target=self._drain_stderr, args=(inst,),
                 name=f"skimmer-stderr-{inst.instance_id}", daemon=True,
-            ).start()
+            )
+            inst.stderr_thread.start()
             log.info("started skimmer %s (%s) pid %s", inst.instance_id, source_id, proc.pid)
             return inst.to_dict()
 
@@ -577,6 +677,7 @@ class SkimmerSupervisor:
                 inst.returncode = rc
                 inst.stopped_ts = time.time()
                 inst.stop_reason = "requested"
+            self._finish_stderr(inst)
             self._close_pipes(inst)
             return inst.to_dict()
 
@@ -600,6 +701,7 @@ class SkimmerSupervisor:
                     inst.returncode = rc
                     inst.stopped_ts = time.time()
                     inst.stop_reason = "hub_shutdown"
+                self._finish_stderr(inst)
                 self._close_pipes(inst)
                 out.append(inst.to_dict())
         return out

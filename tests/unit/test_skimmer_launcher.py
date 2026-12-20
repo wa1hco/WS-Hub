@@ -31,7 +31,9 @@ STUB = textwrap.dedent('''
     keys = ["WS_HUB_URL", "WS_HUB_SOURCE_ID", "WS_HUB_BAND", "WS_HUB_MODES",
             "WS_HUB_HEADLESS", "WS_HUB_SKIMMER_ID", "WS_HUB_CENTER_HZ",
             "WS_HUB_SPAN_LO_HZ", "WS_HUB_SPAN_HI_HZ", "WS_HUB_RECEIVER",
-            "WS_HUB_ANTENNA", "WS_HUB_STATION", "STUB_MARK"]
+            "WS_HUB_ANTENNA", "WS_HUB_STATION", "STUB_MARK",
+            "WS_HUB_UI_PORT", "WS_HUB_SAMPLE_RATE_HZ", "WS_HUB_UDP_ADDR",
+            "WS_HUB_RECEIVER_OPTS"]
     out = sys.argv[1]
     mode = sys.argv[2] if len(sys.argv) > 2 else "normal"
     with open(out + "." + str(os.getpid()) + ".tmp", "w") as f:
@@ -302,6 +304,173 @@ class TestSupervisorLifecycle(LauncherTestBase):
         with self.assertRaises(sl.SkimmerLaunchError) as cm:
             sup.start("multi", "6m")
         self.assertEqual(cm.exception.status, 409)
+
+
+class TestLaunchRefinements(LauncherTestBase):
+    def _wait_done(self, sup, instance_id, timeout=5.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            inst = next(i for i in sup.snapshot()["instances"]
+                        if i["instance_id"] == instance_id)
+            if inst["status"] != "running":
+                return inst
+            time.sleep(0.05)
+        self.fail(f"{instance_id} still running")
+
+    def test_optional_fields_become_env_and_roster_fields(self):
+        self.write("fm-skim.json", _manifest("fm-skim", self.stub, self.env_out, multi=True))
+        sup = self.supervisor()
+        opts = {"z": 1, "a": "x", "nested": {"k": [1, 2]}}
+        rec = sup.start("fm-skim", "2m", ui_port=0, sample_rate_hz=2_000_000,
+                        udp_addr="224.0.0.73:2237",
+                        receiver="soapy:driver=sdrplay,mode=ST,serial=24051DC334",
+                        receiver_opts=opts)
+        env = self.stub_env(rec["pid"])
+        self.assertEqual(env["WS_HUB_UI_PORT"], "0")
+        self.assertEqual(env["WS_HUB_SAMPLE_RATE_HZ"], "2000000")
+        self.assertEqual(env["WS_HUB_UDP_ADDR"], "224.0.0.73:2237")
+        self.assertEqual(env["WS_HUB_RECEIVER"], "soapy:driver=sdrplay,mode=ST,serial=24051DC334")
+        self.assertEqual(env["WS_HUB_RECEIVER_OPTS"],
+                         '{"a":"x","nested":{"k":[1,2]},"z":1}')
+        self.assertEqual(rec["ui_port"], 0)
+        self.assertEqual(rec["sample_rate_hz"], 2_000_000)
+        self.assertEqual(rec["udp_addr"], "224.0.0.73:2237")
+        self.assertEqual(rec["receiver_opts"], opts)
+        self.assertFalse(rec["permanent_error"])
+        self.assertEqual(rec["last_error"], "")
+
+    def test_optional_fields_absent_by_default(self):
+        self.write("cw-skim.json", _manifest("cw-skim", self.stub, self.env_out,
+                                             env={"WS_HUB_UI_PORT": "9999"}))
+        sup = self.supervisor()
+        rec = sup.start("cw-skim", "6m")
+        env = self.stub_env(rec["pid"])
+        for k in ("WS_HUB_UI_PORT", "WS_HUB_SAMPLE_RATE_HZ", "WS_HUB_UDP_ADDR",
+                  "WS_HUB_RECEIVER_OPTS"):
+            self.assertIsNone(env[k], k)
+        for k in ("ui_port", "sample_rate_hz", "udp_addr", "receiver_opts"):
+            self.assertIsNone(rec[k], k)
+
+    def test_optional_field_validation(self):
+        self.write("cw-skim.json", _manifest("cw-skim", self.stub, self.env_out))
+        sup = self.supervisor()
+        for kwargs in [
+            {"ui_port": -1}, {"ui_port": "abc"}, {"ui_port": True}, {"ui_port": 1.5},
+            {"sample_rate_hz": 0}, {"sample_rate_hz": -48000}, {"sample_rate_hz": "x"},
+            {"udp_addr": ""}, {"udp_addr": "   "}, {"udp_addr": 2237},
+            {"receiver_opts": ["a"]}, {"receiver_opts": "daxiq=2"}, {"receiver_opts": 3},
+        ]:
+            with self.assertRaises(sl.SkimmerLaunchError, msg=str(kwargs)) as cm:
+                sup.start("cw-skim", "6m", **kwargs)
+            self.assertEqual(cm.exception.status, 400, str(kwargs))
+        self.assertEqual(sup.snapshot()["instances"], [])
+        rec = sup.start("cw-skim", "6m", ui_port="8080", sample_rate_hz="192000")
+        self.assertEqual(rec["ui_port"], 8080)
+        self.assertEqual(rec["sample_rate_hz"], 192000)
+
+    def test_bands_star_all_bands(self):
+        self.write("ws-skim.json", _manifest("ws-skim", self.stub, self.env_out,
+                                             protocol="wsjtx-udp", bands=["*"]))
+        self.write("mixed.json", _manifest("mixed", self.stub, self.env_out, bands=["*", "6m"]))
+        mans, errs = sl.discover_skimmer_manifests(self.dir)
+        self.assertEqual([m.id for m in mans], ["ws-skim"])
+        self.assertEqual(mans[0].bands, ["*"])
+        self.assertEqual([e["file"] for e in errs], ["mixed.json"])
+        self.assertIn('"*"', errs[0]["error"])
+        man, err = sl.validate_manifest({"id": "x", "exec": ["x"], "bands": ["6m", "2m"]})
+        self.assertIsNone(err)
+        self.assertEqual(man.bands, ["6m", "2m"])
+
+    def test_exit_78_is_permanent_failure(self):
+        code = ("import sys\n"
+                "print('starting up', file=sys.stderr)\n"
+                "print('WS_HUB_ERROR: old reason', file=sys.stderr)\n"
+                "print('WS_HUB_ERROR: Flex max panadapters reached', file=sys.stderr)\n"
+                "sys.exit(78)\n")
+        self.write("ws-skim.json", _manifest("ws-skim", self.stub, self.env_out,
+                                             exec=[sys.executable, "-c", code]))
+        sup = self.supervisor()
+        rec = sup.start("ws-skim", "6m")
+        inst = self._wait_done(sup, rec["instance_id"])
+        self.assertEqual(inst["status"], "failed")
+        self.assertIs(inst["permanent_error"], True)
+        self.assertEqual(inst["returncode"], 78)
+        self.assertEqual(inst["last_error"], "Flex max panadapters reached")
+        # Stopping an already-failed instance returns it unchanged.
+        self.assertEqual(sup.stop(rec["instance_id"])["status"], "failed")
+
+    def test_last_error_trimmed_to_240(self):
+        code = ("import sys\n"
+                "print('WS_HUB_ERROR: ' + 'x' * 400, file=sys.stderr)\n"
+                "sys.exit(78)\n")
+        self.write("long.json", _manifest("long", self.stub, self.env_out,
+                                          exec=[sys.executable, "-c", code]))
+        sup = self.supervisor()
+        rec = sup.start("long", "6m")
+        inst = self._wait_done(sup, rec["instance_id"])
+        self.assertEqual(inst["status"], "failed")
+        self.assertEqual(len(inst["last_error"]), 240)
+
+    def test_transient_exit_and_clean_stop_not_permanent(self):
+        self.write("crash.json", _manifest("crash", self.stub, self.env_out,
+                                           exec=[sys.executable, "-c", "raise SystemExit(3)"]))
+        self.write("cw-skim.json", _manifest("cw-skim", self.stub, self.env_out))
+        sup = self.supervisor()
+        c = sup.start("crash", "6m")
+        inst = self._wait_done(sup, c["instance_id"])
+        self.assertEqual(inst["status"], "exited")
+        self.assertIs(inst["permanent_error"], False)
+        r = sup.start("cw-skim", "6m")
+        self.stub_env(r["pid"])
+        stopped = sup.stop(r["instance_id"])
+        self.assertEqual(stopped["status"], "stopped")
+        self.assertIs(stopped["permanent_error"], False)
+
+    def test_api_passes_optional_fields(self):
+        self.old_dir = os.environ.get("WIMS_SKIMMERS_DIR")
+        os.environ["WIMS_SKIMMERS_DIR"] = str(self.dir)
+        live = LiveFleet()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(live, 1.0))
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            self.write("fm-skim.json", _manifest("fm-skim", self.stub, self.env_out, multi=True))
+            port = server.server_address[1]
+
+            def post(body):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/station/v1/skimmers/start",
+                    data=json.dumps(body).encode(), method="POST",
+                    headers={"Content-Type": "application/json"})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read())
+                except urllib.error.HTTPError as exc:
+                    return exc.code, json.loads(exc.read())
+
+            status, res = post({"skimmer_id": "fm-skim", "band": "70cm", "ui_port": 0,
+                                "sample_rate_hz": 10000000,
+                                "receiver": "sdrconnect:ws://127.0.0.1:5454",
+                                "receiver_opts": {"mode": "ST"}})
+            self.assertEqual(status, 200, res)
+            env = self.stub_env(res["instance"]["pid"])
+            self.assertEqual(env["WS_HUB_UI_PORT"], "0")
+            self.assertEqual(env["WS_HUB_SAMPLE_RATE_HZ"], "10000000")
+            self.assertEqual(env["WS_HUB_RECEIVER_OPTS"], '{"mode":"ST"}')
+            self.assertEqual(post({"skimmer_id": "fm-skim", "band": "2m",
+                                   "receiver_opts": "bad"})[0], 400)
+            self.assertEqual(post({"skimmer_id": "fm-skim", "band": "2m",
+                                   "ui_port": -5})[0], 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+            launcher = getattr(live, "_skimmer_launcher", None)
+            if launcher is not None:
+                launcher.stop_all(timeout=2.0)
+            if self.old_dir is None:
+                os.environ.pop("WIMS_SKIMMERS_DIR", None)
+            else:
+                os.environ["WIMS_SKIMMERS_DIR"] = self.old_dir
 
 
 class TestStationApi(LauncherTestBase):
