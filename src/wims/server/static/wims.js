@@ -4396,8 +4396,308 @@ function watchTwoServers() {
   setInterval(check, 10000);
 }
 
+
+// ---- Phase 2: Station Roster & Local Skimmers (Setup page) ----
+const STATION_MODES = ["CW", "FT8", "FT4", "MSK144", "Q65", "FM", "SSB"];
+let _stationSlots = [];
+let _stationDirty = false;
+let _stationLoaded = false;
+
+function _stationSetMsg(text, isErr) {
+  const el = $("station-slots-msg");
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = isErr ? "warn" : "hint";
+}
+
+function _renderStationManifests(manifests, errors) {
+  const empty = $("station-manifests-empty");
+  const tbl = $("station-manifests-tbl");
+  const body = $("station-manifests-body");
+  const errEl = $("station-manifest-errors");
+  const list = Array.isArray(manifests) ? manifests : [];
+  if (empty) empty.hidden = list.length > 0;
+  if (tbl) tbl.hidden = list.length === 0;
+  if (body) {
+    body.innerHTML = list.map(m => {
+      const modes = (m.modes || []).join(", ") || "-";
+      const bands = (m.bands || []).join(", ") || "-";
+      return "<tr>" +
+        "<td><b>" + escHtml(m.name || m.id || "") + "</b> <span class=\"hint\">(" + escHtml(m.id || "") + ")</span></td>" +
+        "<td>" + escHtml(modes) + "</td>" +
+        "<td>" + escHtml(bands) + "</td>" +
+        "<td><code>" + escHtml(m.protocol || "") + "</code></td>" +
+        "</tr>";
+    }).join("");
+  }
+  if (errEl) {
+    const errs = Array.isArray(errors) ? errors : [];
+    if (errs.length) {
+      errEl.textContent = "Some skimmer manifest files could not be read: " +
+        errs.map(e => (e.file || "manifest") + " (" + (e.error || "invalid") + ")").join("; ");
+      errEl.hidden = false;
+    } else {
+      errEl.textContent = "";
+      errEl.hidden = true;
+    }
+  }
+}
+
+function _renderStationSlots() {
+  const empty = $("station-slots-empty");
+  const tbl = $("station-slots-tbl");
+  const body = $("station-slots-body");
+  if (!tbl || !body) return;
+  if (empty) empty.hidden = _stationSlots.length > 0;
+  tbl.hidden = _stationSlots.length === 0;
+  body.innerHTML = _stationSlots.map((slot, idx) => {
+    const active = new Set((slot.modes || []).map(m => String(m).toUpperCase()));
+    const checks = STATION_MODES.map(m => {
+      const checked = active.has(m) ? " checked" : "";
+      return "<label><input type=\"checkbox\" data-slot-idx=\"" + idx + "\" data-mode=\"" + m + "\"" + checked + "> " + m + "</label>";
+    }).join("");
+    const stAnt = [slot.station || "", slot.antenna || ""].filter(Boolean).join(" / ");
+    return "<tr data-slot-row=\"" + idx + "\">" +
+      "<td><input type=\"text\" data-slot-idx=\"" + idx + "\" data-field=\"slot_id\" value=\"" + escAttr(slot.slot_id || "") + "\" size=\"11\" placeholder=\"6m-main\"></td>" +
+      "<td><input type=\"text\" data-slot-idx=\"" + idx + "\" data-field=\"band\" value=\"" + escAttr(slot.band || "") + "\" size=\"5\" placeholder=\"6m\"></td>" +
+      "<td><input type=\"text\" data-slot-idx=\"" + idx + "\" data-field=\"station_ant\" value=\"" + escAttr(stAnt) + "\" size=\"14\" placeholder=\"6m-A / Yagi\"></td>" +
+      "<td><input type=\"text\" data-slot-idx=\"" + idx + "\" data-field=\"receiver\" value=\"" + escAttr(slot.receiver || "") + "\" size=\"18\" placeholder=\"optional\"></td>" +
+      "<td><span class=\"station-modes\">" + checks + "</span></td>" +
+      "<td><input type=\"checkbox\" data-slot-idx=\"" + idx + "\" data-field=\"enabled\"" + (slot.enabled !== false ? " checked" : "") + "></td>" +
+      "<td><button type=\"button\" class=\"azbtn\" data-slot-remove=\"" + idx + "\" title=\"Remove slot\">&#10005;</button></td>" +
+      "</tr>";
+  }).join("");
+}
+
+function _renderStationInstances(instances) {
+  const empty = $("station-instances-empty");
+  const tbl = $("station-instances-tbl");
+  const body = $("station-instances-body");
+  if (!tbl || !body) return;
+  const list = Array.isArray(instances) ? instances : [];
+  if (empty) empty.hidden = list.length > 0;
+  tbl.hidden = list.length === 0;
+  body.innerHTML = list.map(inst => {
+    const st = String(inst.status || "stopped").toLowerCase();
+    let stHtml = "<span class=\"skim-offline\">Stopped</span>";
+    if (st === "running") {
+      stHtml = "<span class=\"skim-online\">Running</span>";
+    } else if (st === "failed") {
+      const reason = inst.last_error ? " - " + escHtml(inst.last_error) : " (permanent config/hardware error)";
+      stHtml = "<span class=\"skim-failed\">Failed</span><span class=\"hint\">" + reason + "</span>";
+    } else if (st === "exited") {
+      stHtml = "<span class=\"skim-offline\">Stopped</span>";
+    }
+    const modes = (inst.modes || []).join(", ") || "-";
+    const actionBtn = st === "running"
+      ? "<button type=\"button\" class=\"azbtn\" data-inst-stop=\"" + escAttr(inst.instance_id || inst.source_id || "") + "\">Stop</button>"
+      : "<button type=\"button\" class=\"azbtn\" data-inst-start=\"" + escAttr(inst.source_id || "") + "\" data-inst-skimmer=\"" + escAttr(inst.skimmer_id || "") + "\" data-inst-band=\"" + escAttr(inst.band || "") + "\" data-inst-modes=\"" + escAttr((inst.modes || []).join(",")) + "\">Start</button>";
+    return "<tr>" +
+      "<td><code>" + escHtml(inst.source_id || "") + "</code></td>" +
+      "<td>" + escHtml(inst.skimmer_name || inst.skimmer_id || "") + "</td>" +
+      "<td>" + escHtml(inst.band || "") + "</td>" +
+      "<td>" + escHtml(modes) + "</td>" +
+      "<td>" + stHtml + "</td>" +
+      "<td>" + actionBtn + "</td>" +
+      "</tr>";
+  }).join("");
+}
+
+function _renderStationForwarder(fwd) {
+  const line = $("station-forwarder-line");
+  if (!line) return;
+  if (!fwd || !fwd.target_url) {
+    line.textContent = "Standalone / Central Exchange mode (events stay on this PC).";
+    return;
+  }
+  if (!fwd.enabled) {
+    line.textContent = "Event forwarding paused" + (fwd.last_error ? ": " + fwd.last_error : ".");
+    return;
+  }
+  let msg = "Forwarding skimmer events to " + fwd.target_url +
+    " (sent " + (fwd.forwarded_count || 0) +
+    (fwd.dropped_count ? ", dropped " + fwd.dropped_count : "") + ").";
+  if (fwd.last_error) msg += " Last issue: " + fwd.last_error;
+  line.textContent = msg;
+}
+
+function loadStationRoster(forceSlots) {
+  if (!$("station-roster-card")) return;
+  fetch("/api/station/v1/roster")
+    .then(r => r.json())
+    .then(data => {
+      _renderStationManifests(data.manifests, data.manifest_errors);
+      _renderStationInstances(data.instances);
+      _renderStationForwarder(data.forwarder);
+      if (!_stationLoaded || forceSlots || !_stationDirty) {
+        _stationLoaded = true;
+        _stationDirty = false;
+        _stationSlots = Array.isArray(data.slots) ? data.slots.map(s => Object.assign({}, s)) : [];
+        _renderStationSlots();
+        const rc = $("station-allow-remote");
+        if (rc) rc.checked = !!data.allow_remote_control;
+        const cu = $("station-central-url");
+        if (cu && document.activeElement !== cu) cu.value = data.central_hub_url || "";
+      }
+    })
+    .catch(() => {});
+}
+
+function _applyStationSlots() {
+  const rc = $("station-allow-remote");
+  const cu = $("station-central-url");
+  const payload = {
+    allow_remote_control: !!(rc && rc.checked),
+    central_hub_url: cu ? cu.value.trim() : "",
+    slots: _stationSlots.map(s => ({
+      slot_id: (s.slot_id || "").trim(),
+      band: (s.band || "").trim(),
+      station: (s.station || "").trim(),
+      antenna: (s.antenna || "").trim(),
+      receiver: (s.receiver || "").trim(),
+      modes: Array.isArray(s.modes) ? s.modes : [],
+      enabled: s.enabled !== false,
+    })),
+    reconcile: true,
+  };
+  _stationSetMsg("Saving and syncing skimmers...", false);
+  fetch("/api/station/v1/slots", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+    .then(r => r.json().then(d => ({ ok: r.ok, d })))
+    .then(({ ok, d }) => {
+      if (!ok || !d.ok) {
+        _stationSetMsg(d.error || "Could not save station slots.", true);
+        return;
+      }
+      _stationDirty = false;
+      const rec = d.reconcile || {};
+      const started = (rec.started || []).length;
+      const stopped = (rec.stopped || []).length;
+      const errs = (rec.errors || []).length;
+      let summary = "Saved. Started " + started + ", stopped " + stopped + ".";
+      if (errs) summary += " " + errs + " skimmer(s) could not start.";
+      _stationSetMsg(summary, errs > 0);
+      loadStationRoster(true);
+    })
+    .catch(err => _stationSetMsg("Save failed: " + err, true));
+}
+
+function initStationRoster() {
+  const card = $("station-roster-card");
+  if (!card) return;
+  const addBtn = $("station-slot-add");
+  if (addBtn) {
+    addBtn.addEventListener("click", () => {
+      const n = _stationSlots.length + 1;
+      _stationSlots.push({
+        slot_id: "slot-" + n,
+        band: "6m",
+        station: "",
+        antenna: "",
+        receiver: "",
+        modes: ["CW"],
+        enabled: true,
+      });
+      _stationDirty = true;
+      _renderStationSlots();
+    });
+  }
+  const applyBtn = $("station-slots-apply");
+  if (applyBtn) applyBtn.addEventListener("click", _applyStationSlots);
+  const refreshBtn = $("station-roster-refresh");
+  if (refreshBtn) refreshBtn.addEventListener("click", () => loadStationRoster(false));
+
+  const rc = $("station-allow-remote");
+  if (rc) rc.addEventListener("change", () => { _stationDirty = true; });
+  const cu = $("station-central-url");
+  if (cu) cu.addEventListener("input", () => { _stationDirty = true; });
+
+  const slotsBody = $("station-slots-body");
+  if (slotsBody) {
+    slotsBody.addEventListener("input", (ev) => {
+      const t = ev.target;
+      if (!t || t.dataset.slotIdx == null) return;
+      const idx = Number(t.dataset.slotIdx);
+      const slot = _stationSlots[idx];
+      if (!slot) return;
+      const f = t.dataset.field;
+      if (f === "station_ant") {
+        const parts = String(t.value || "").split("/");
+        slot.station = (parts[0] || "").trim();
+        slot.antenna = parts.slice(1).join("/").trim();
+      } else if (f) {
+        slot[f] = t.value;
+      }
+      _stationDirty = true;
+    });
+    slotsBody.addEventListener("change", (ev) => {
+      const t = ev.target;
+      if (!t || t.dataset.slotIdx == null) return;
+      const idx = Number(t.dataset.slotIdx);
+      const slot = _stationSlots[idx];
+      if (!slot) return;
+      if (t.dataset.field === "enabled") {
+        slot.enabled = !!t.checked;
+        _stationDirty = true;
+      } else if (t.dataset.mode) {
+        const mode = t.dataset.mode;
+        const set = new Set((slot.modes || []).map(m => String(m).toUpperCase()));
+        if (t.checked) set.add(mode);
+        else set.delete(mode);
+        slot.modes = STATION_MODES.filter(m => set.has(m));
+        _stationDirty = true;
+      }
+    });
+    slotsBody.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-slot-remove]");
+      if (!btn) return;
+      const idx = Number(btn.dataset.slotRemove);
+      _stationSlots.splice(idx, 1);
+      _stationDirty = true;
+      _renderStationSlots();
+    });
+  }
+
+  const instBody = $("station-instances-body");
+  if (instBody) {
+    instBody.addEventListener("click", (ev) => {
+      const stopBtn = ev.target.closest("[data-inst-stop]");
+      if (stopBtn) {
+        const key = stopBtn.dataset.instStop;
+        fetch("/api/station/v1/skimmers/stop", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ instance_id: key }),
+        }).then(() => loadStationRoster(false)).catch(() => {});
+        return;
+      }
+      const startBtn = ev.target.closest("[data-inst-start]");
+      if (startBtn) {
+        const modes = (startBtn.dataset.instModes || "").split(",").filter(Boolean);
+        fetch("/api/station/v1/skimmers/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            skimmer_id: startBtn.dataset.instSkimmer,
+            band: startBtn.dataset.instBand,
+            source_id: startBtn.dataset.instStart || undefined,
+            modes: modes.length ? modes : undefined,
+          }),
+        }).then(() => loadStationRoster(false)).catch(() => {});
+      }
+    });
+  }
+
+  loadStationRoster(true);
+  setInterval(() => loadStationRoster(false), 5000);
+}
+
 function connect() {
   wireTipButtons();
+  initStationRoster();
   watchTwoServers();
   wireLogPage();
   const tab = statusTabFromPath();

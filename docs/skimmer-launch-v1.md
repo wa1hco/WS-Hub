@@ -260,8 +260,86 @@ or `{ "source_id": "shack-pc-6m-cw-1" }`.
 - **403** caller is not on this PC
 - **404** no such instance
 
-Start and stop accept requests only from the same PC (loopback) in Phase 1.
-Controlling another PC's skimmers is part of the Phase 2 remote view/control.
+### Access control & opt-in LAN remote cover (`allow_remote_control`)
+
+By default (`allow_remote_control: false`), mutating endpoints
+(`POST /api/station/v1/skimmers/start`, `POST /api/station/v1/skimmers/stop`,
+`PUT /api/station/v1/slots`, and `POST /api/station/v1/slots/reconcile`) accept
+requests only from loopback (`127.0.0.0/8`, `::1`) and return `403` to any
+other address.
+
+When an operator enables **Allow LAN remote cover** (`allow_remote_control: true`)
+so another station on the local network can cover a band during a break, private
+LAN peers (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`,
+`::1`, `fc00::/7`, `fe80::/10`) may also call those endpoints. Public/routable
+IP addresses are always rejected with `403`.
+
+### `GET /api/station/v1/slots` and `PUT /api/station/v1/slots`
+
+Each PC persists its own band/station slots and settings in `station_roster.json`
+(inside the WS Hub config directory; `WIMS_STATION_ROSTER` overrides the path
+for tests). `GET /api/station/v1/roster` also includes `slots`,
+`allow_remote_control`, `central_hub_url`, and `forwarder` status.
+
+`PUT /api/station/v1/slots` updates any provided fields and persists atomically:
+
+```json
+{
+  "allow_remote_control": false,
+  "central_hub_url": "http://192.168.1.50:8787",
+  "reconcile": true,
+  "slots": [
+    {
+      "slot_id": "6m-main",
+      "band": "6m",
+      "station": "6m-A",
+      "receiver": "RSPduo tuner A",
+      "antenna": "5el Yagi",
+      "modes": ["CW", "FT8"],
+      "enabled": true
+    }
+  ]
+}
+```
+
+When `reconcile: true` is included, WS Hub immediately runs mode-to-skimmer
+reconciliation and includes a `"reconcile"` summary in the response.
+
+### `POST /api/station/v1/slots/reconcile`
+
+Matches every enabled slot's desired `modes` against installed manifests whose
+`bands` include the slot's `band` (or `["*"]`). Overlapping modes handled by
+the same manifest are grouped into one instance with
+`source_id = <host>-<slot_id>-<manifest_id>`:
+
+- Starts missing instances via the local `SkimmerSupervisor`.
+- Skips any slot-managed instance that previously exited with permanent error
+  code `78` (avoiding restart loops) unless `{"clear_permanent_errors": true}`
+  is explicitly passed or the operator starts it manually.
+- Cleanly stops running slot-managed instances when their slot is disabled or
+  their modes are unchecked. Never stops manually started ad-hoc instances.
+
+Returns `200 { "ok": true, "started": [...], "stopped": [...], "skipped_permanent_error": [...], "errors": [...] }`.
+
+### `GET /api/station/v1/remote?url=<http://lan-ip:8787>`
+
+Server-side proxy that fetches `GET <peer>/api/station/v1/roster` from another
+WS Hub PC on the private LAN without browser CORS issues. Strictly validates
+`http://` or `https://` scheme, rejects userinfo and redirects, and verifies
+that the host (or all of its resolved addresses) is a private LAN IP (`403`
+for public IPs).
+
+### Local-to-Central `skim-v1` event replication (`X-WSHub-Forwarded: 1`)
+
+When `central_hub_url` is set (and does not point to this server itself), every
+accepted `POST /api/skim/v1/events` batch that does **not** carry the header
+`X-WSHub-Forwarded: 1` is enqueued onto a bounded, non-blocking background queue
+(500 batches; drops oldest on overflow so local ingest never stalls if the
+Central Exchange is offline). The forwarder POSTs each batch to
+`<central_hub_url>/api/skim/v1/events` with `X-WSHub-Forwarded: 1`, preventing
+forwarding loops. Forwarder counters (`enabled`, `target_url`,
+`forwarded_count`, `dropped_count`, `last_error`) are reported under
+`forwarder` in `GET /api/station/v1/roster`.
 
 ## 7. Checklist for a skimmer
 

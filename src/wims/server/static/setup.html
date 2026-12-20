@@ -181,6 +181,66 @@
     </table>
   </div>
 
+  <div id="station-roster-card" class="station-card">
+    <h2>Station Roster &amp; Local Skimmers
+      <span class="advtip"><button type="button" class="tipbtn" title="Choose which bands and modes this PC should skim. WS Hub automatically starts and stops the installed receive-only skimmers on this PC to match your selections. Skimmers never transmit or key a radio." aria-label="Help for Station Roster and Local Skimmers">?</button><span class="tiptxt" role="tooltip">Choose which bands and modes this PC should skim. WS Hub automatically starts and stops the installed receive-only skimmers on this PC to match your selections. Skimmers never transmit or key a radio.</span></span>
+    </h2>
+    <p class="hint" style="font-size:12px;margin:0 0 8px 0">
+      Installed skimmers discovered on this PC are listed below. Add a band slot, check the modes you want, and click <b>Apply &amp; Sync Skimmers</b>.
+    </p>
+
+    <div style="margin:6px 0 10px 0">
+      <div class="station-subhead">Installed skimmers</div>
+      <p id="station-manifests-empty" class="hint" style="font-size:12px;margin:2px 0">No skimmer packages installed on this PC yet.</p>
+      <table id="station-manifests-tbl" class="tight" hidden>
+        <thead><tr>
+          <th>Name</th><th>Modes</th><th>Bands</th><th>Protocol</th>
+        </tr></thead>
+        <tbody id="station-manifests-body"></tbody>
+      </table>
+      <p id="station-manifest-errors" class="warn" style="font-size:12px;margin:4px 0 0 0" hidden></p>
+    </div>
+
+    <div style="margin:10px 0">
+      <div class="station-subhead">Band &amp; station slots</div>
+      <p id="station-slots-empty" class="hint" style="font-size:12px;margin:2px 0">No band slots configured yet. Click <b>+ Add slot</b> to set up automatic skimming on this PC.</p>
+      <table id="station-slots-tbl" class="tight" hidden>
+        <thead><tr>
+          <th>Slot ID</th><th>Band</th><th>Station / Antenna</th><th>Receiver</th><th>Modes</th><th>On</th><th></th>
+        </tr></thead>
+        <tbody id="station-slots-body"></tbody>
+      </table>
+      <div class="syncrow" style="margin-top:8px;gap:10px;align-items:center">
+        <button type="button" id="station-slot-add">+ Add slot</button>
+        <button type="button" id="station-slots-apply">Apply &amp; Sync Skimmers</button>
+        <button type="button" id="station-roster-refresh">Refresh</button>
+        <span id="station-slots-msg" class="hint" style="font-size:12px"></span>
+      </div>
+    </div>
+
+    <div style="margin:10px 0">
+      <div class="station-subhead">Skimmer instances on this PC</div>
+      <p id="station-instances-empty" class="hint" style="font-size:12px;margin:2px 0">No skimmer instances started yet.</p>
+      <table id="station-instances-tbl" class="tight" hidden>
+        <thead><tr>
+          <th>Source ID</th><th>Skimmer</th><th>Band</th><th>Modes</th><th>Status</th><th>Action</th>
+        </tr></thead>
+        <tbody id="station-instances-body"></tbody>
+      </table>
+    </div>
+
+    <div class="station-opts">
+      <label style="font-size:13px" title="When checked, another operator PC on this local network can start or stop this PC's skimmers while you take a break.">
+        <input type="checkbox" id="station-allow-remote"> Allow LAN remote cover
+      </label>
+      <label style="font-size:13px" title="Optional. Address of the main WS Hub PC on your network (for example http://192.168.1.50:8787). Leave blank if this PC is the main server.">
+        Central Exchange URL
+        <input id="station-central-url" size="30" spellcheck="false" autocomplete="off" placeholder="http://192.168.1.50:8787 (optional)">
+      </label>
+    </div>
+    <p id="station-forwarder-line" class="hint" style="font-size:12px;margin:4px 0 0 0"></p>
+  </div>
+
   <h2>Networking checklist</h2>
   <p class="hint" style="font-size:12px;color:var(--dim);margin:0 0 6px 0">
     Flat LAN; WSJT-X multicast by band port; N1MM external broadcast to WS Hub; see
