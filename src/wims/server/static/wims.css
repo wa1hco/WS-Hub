@@ -459,11 +459,3 @@ button.azbtn:hover { background: #eef4fb; }
 .act-link:hover { text-decoration: underline; }
 .skim-online { color: var(--alive); font-weight: 600; }
 .skim-offline { color: var(--dim); }
-
-.station-card { margin: 14px 0 18px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--card, #fff); }
-.station-card h2 { margin-top: 0; }
-.station-subhead { font-size: 12px; font-weight: 600; color: var(--dim); margin: 4px 0; text-transform: uppercase; letter-spacing: .3px; }
-.station-opts { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
-.station-modes { display: inline-flex; gap: 6px; flex-wrap: wrap; }
-.station-modes label { font-size: 11px; white-space: nowrap; }
-.skim-failed { color: var(--dead, #b42318); font-weight: 600; }
