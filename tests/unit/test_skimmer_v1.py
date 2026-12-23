@@ -482,6 +482,60 @@ def test_http_endpoints_and_snapshot_integration():
         server.server_close()
 
 
+def test_kind_sdr_is_not_a_skimmer():
+    """Layer 1 SDR managers (kind "sdr") are ignored; mode skimmers are kept."""
+    hub = SkimmerHub()
+    code, resp = hub.ingest({
+        "v": 1,
+        "source_id": "fm-2m",
+        "events": [{"type": "heartbeat", "name": "FM-Skim 2m", "kind": "fm",
+                     "receiver": "RSPduo", "antenna": "2m Vertical"}],
+    }, now=NOW)
+    assert code == 200 and resp["accepted"] == 1
+
+    # The retired SDR Hub heartbeat, as it was sent.
+    code, resp = hub.ingest({
+        "v": 1,
+        "source_id": "sdr-hub-dell",
+        "events": [{"type": "heartbeat", "name": "SDR Hub", "kind": "sdr",
+                     "modes": [], "host": "dell", "ui_url": "http://127.0.0.1:8789/"}],
+    }, now=NOW)
+    assert code == 200
+    assert resp["accepted"] == 0
+    assert len(resp["rejected"]) == 1 and "sdr" in resp["rejected"][0]["error"]
+
+    # Later events from that source without a kind are ignored too.
+    code, resp = hub.ingest({
+        "v": 1,
+        "source_id": "sdr-hub-dell",
+        "events": [
+            {"type": "activity", "activity_id": "a1", "state": "start",
+             "freq_hz": 144_390_000, "mode": "FM"},
+            {"type": "spot", "call": "W1AW", "freq_hz": 144_390_000, "mode": "FM"},
+        ],
+    }, now=NOW)
+    assert resp["accepted"] == 0 and len(resp["rejected"]) == 2
+
+    snaps = hub.skimmers_snapshot(NOW + 1)
+    assert [s["source_id"] for s in snaps] == ["fm-2m"]
+    assert snaps[0]["receiver"] == "RSPduo" and snaps[0]["antenna"] == "2m Vertical"
+    assert hub.activity_snapshot(NOW + 1) == []
+
+    # A source that was listed and then reports kind sdr is removed.
+    hub.ingest({"v": 1, "source_id": "odd", "events": [
+        {"type": "heartbeat", "name": "Odd", "kind": "cw"}]}, now=NOW)
+    assert "odd" in {s["source_id"] for s in hub.skimmers_snapshot(NOW)}
+    hub.ingest({"v": 1, "source_id": "odd", "events": [
+        {"type": "heartbeat", "name": "Odd", "kind": "SDR"}]}, now=NOW)
+    assert "odd" not in {s["source_id"] for s in hub.skimmers_snapshot(NOW)}
+
+    # The same id later announcing a mode kind is accepted again.
+    code, resp = hub.ingest({"v": 1, "source_id": "odd", "events": [
+        {"type": "heartbeat", "name": "CW Skim", "kind": "cw"}]}, now=NOW)
+    assert resp["accepted"] == 1
+    assert "odd" in {s["source_id"] for s in hub.skimmers_snapshot(NOW)}
+
+
 if __name__ == "__main__":
     passed = 0
     for _name, _fn in list(globals().items()):

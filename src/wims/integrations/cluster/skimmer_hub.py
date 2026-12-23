@@ -268,6 +268,12 @@ class NativeSpot:
     ts: float = 0.0
 
 
+# Layer 1 SDR managers are not skimmers. The retired SDR Hub announced itself
+# with kind "sdr"; WS Hub (Layer 3) lists and accepts Layer 2 mode skimmers only
+# (cw, fm, ws, ssb, ...), so events from a kind "sdr" source are not kept.
+NON_SKIMMER_KINDS = frozenset({"sdr"})
+
+
 class SkimmerHub:
     """Thread-safe store for native WS Hub Skimmer Protocol v1 sources & activity."""
 
@@ -276,6 +282,7 @@ class SkimmerHub:
         self._sources: dict[str, SkimmerSource] = {}
         self._activities: dict[tuple[str, str], BandActivity] = {}
         self._spot_index: dict[tuple[str, str], NativeSpot] = {}
+        self._non_skimmer_sources: set[str] = set()
 
     def ingest(
         self,
@@ -327,6 +334,12 @@ class SkimmerHub:
                     rejected.append({"index": idx, "error": "missing event type"})
                     continue
                 ev_source = _trim(ev.get("source_id"), _MAX_STR) or top_source
+                if self._is_non_skimmer_event_locked(ev_source, ev_type, ev):
+                    rejected.append({
+                        "index": idx,
+                        "error": "kind 'sdr' is an SDR manager, not a mode skimmer; ignored",
+                    })
+                    continue
                 try:
                     if ev_type in ("heartbeat", "hello"):
                         self._handle_heartbeat_locked(ev_source, ev, stamp)
@@ -350,6 +363,33 @@ class SkimmerHub:
                 on_spot(spot)
 
         return 200, {"ok": True, "accepted": accepted, "rejected": rejected}
+
+    def _is_non_skimmer_event_locked(self, source_id: str, ev_type: str, ev: dict) -> bool:
+        """True if this event comes from a Layer 1 SDR manager (kind "sdr").
+
+        A heartbeat/hello that names a mode kind clears the mark, so a source id
+        reused by a real skimmer is accepted again.
+        """
+        kind = _trim(ev.get("kind"), 32).lower() if ev.get("kind") else ""
+        if ev_type in ("heartbeat", "hello") and kind:
+            if kind in NON_SKIMMER_KINDS:
+                self._non_skimmer_sources.add(source_id)
+                self._drop_source_locked(source_id)
+                return True
+            self._non_skimmer_sources.discard(source_id)
+            return False
+        if source_id in self._non_skimmer_sources or kind in NON_SKIMMER_KINDS:
+            self._non_skimmer_sources.add(source_id)
+            self._drop_source_locked(source_id)
+            return True
+        return False
+
+    def _drop_source_locked(self, source_id: str) -> None:
+        self._sources.pop(source_id, None)
+        for key in [k for k in self._activities if k[0] == source_id]:
+            del self._activities[key]
+        for key in [k for k in self._spot_index if k[0] == source_id]:
+            del self._spot_index[key]
 
     def _ensure_source_locked(self, source_id: str, stamp: float) -> SkimmerSource:
         src = self._sources.get(source_id)
