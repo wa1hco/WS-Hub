@@ -76,7 +76,7 @@ after ~90 seconds without traffic.
 |---|---|---|
 | `type` | string | `"heartbeat"` or `"hello"` |
 | `name` | string | Human-readable label shown in Setup & Spotted |
-| `kind` | string | `cw`, `fm`, `ssb`, `dv`, `packet`, etc. |
+| `kind` | string | `cw`, `fm`, `ssb`, `dv`, `packet`, etc.  Mode skimmers only. `sdr` names an SDR manager (Layer 1), not a skimmer, so WS Hub ignores events from a `kind: sdr` source and lists it in `rejected`. |
 | `modes` | string[] | Modes this skimmer emits |
 | `spans` | object[] | `[{"lo_hz": int, "hi_hz": int}]` |
 | `receiver` | string | SDR / radio label (e.g. `"RSPduo"`) |
