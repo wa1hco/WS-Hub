@@ -158,6 +158,20 @@ tr.dupe .badge.unconfirmed { color:#7a4e00; }
   border:1px solid var(--line); border-radius:6px;
   box-shadow:0 4px 14px rgba(31,35,40,.12);
 }
+/* Spotted: separate, collapsed filters for each external source. */
+.spot-filters { display:flex; flex-wrap:wrap; gap:4px 8px; align-items:flex-start; margin:0 0 6px; }
+.spot-filter { font-size:12px; color:var(--dim); max-width:100%; }
+.spot-filter > summary {
+  cursor:pointer; padding:1px 8px; border:1px solid var(--line);
+  border-radius:6px; background:var(--panel); user-select:none;
+}
+.spot-filter[open] { flex-basis:100%; }
+.spot-filter[open] > summary { color:var(--accent); }
+.spot-filter-summary { margin-left:4px; }
+.spot-filter-body { padding:4px 8px 2px; gap:6px 12px; }
+.spot-filter-body input[type="text"] { font:inherit; font-size:12px; padding:1px 4px; width:7em; text-transform:uppercase; }
+.spot-filter-body button { font:inherit; font-size:12px; padding:1px 8px; }
+#spot-filter-error { color:#b42318; flex-basis:100%; }
 .col-check { color:var(--text); font-size:12px; display:inline-flex; align-items:center; gap:4px;
              white-space:nowrap; }
 .hint { font-size:12px; color:var(--dim); margin:0 0 8px 0; max-width:72rem; }

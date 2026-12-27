@@ -106,6 +106,98 @@
       <div id="spot-cols" class="col-checks"></div>
     </details>
   </div>
+  <div id="spot-filters" class="spot-filters">
+    <details class="spot-filter" id="spot-psk-filter">
+      <summary title="Filter PSK Reporter rows. Changes are saved automatically.">PSKReporter filter <span class="spot-filter-summary" id="spot-psk-filter-summary"></span></summary>
+      <div class="controls spot-filter-body">
+      <label title="Both: either end in the grid. Heard in grid: a receiver in the grid heard the station. Sent from grid: a station in the grid was heard elsewhere.">Direction
+        <select id="spot-psk-direction" data-spot-filter="psk_direction">
+          <option value="both" selected>Both (to/from grid)</option>
+          <option value="heard">Heard in grid</option>
+          <option value="sent">Sent from grid</option>
+        </select>
+      </label>
+      <label title="Show reports from this time. A longer time uses reports already downloaded now, and asks PSK Reporter for the rest on its next poll (at most every 5 minutes).">Last
+        <select id="spot-psk-window-min" data-spot-filter="psk_window_min">
+          <option value="5">5 min</option>
+          <option value="15" selected>15 min</option>
+          <option value="30">30 min</option>
+          <option value="60">60 min</option>
+        </select>
+      </label>
+      <label title="Show PSK Reporter reports in this mode.">Mode
+        <select id="spot-psk-mode" data-spot-filter="psk_mode">
+          <option value="all" selected>All</option>
+          <option value="FT8">FT8</option>
+          <option value="FT4">FT4</option>
+          <option value="CW">CW</option>
+          <option value="MSK144">MSK144</option>
+          <option value="JS8">JS8</option>
+        </select>
+      </label>
+      <label title="Show reports at or above this signal-to-noise ratio.">Min SNR
+        <select id="spot-psk-min-snr" data-spot-filter="psk_min_snr">
+          <option value="" selected>Any</option>
+          <option value="-24">-24 dB</option>
+          <option value="-20">-20 dB</option>
+          <option value="-15">-15 dB</option>
+          <option value="-10">-10 dB</option>
+          <option value="-5">-5 dB</option>
+          <option value="0">0 dB</option>
+        </select>
+      </label>
+      <label title="Leave blank to use the station grid from WS Hub Setup. Enter a 4-character square to watch another grid.">Grid
+        <input type="text" id="spot-psk-grid" data-spot-filter="psk_grid" maxlength="4" size="5" autocomplete="off" spellcheck="false" placeholder="Setup grid">
+      </label>
+      <button type="button" data-spot-reset="psk">Reset</button>
+      </div>
+    </details>
+    <details class="spot-filter" id="spot-dx-filter">
+      <summary title="Filter DX cluster rows. Spotted lists only stations your Goal still needs. Changes are saved automatically.">DX Cluster filter <span class="spot-filter-summary" id="spot-dx-filter-summary"></span></summary>
+      <div class="controls spot-filter-body">
+      <label title="Show spots from spotters near you, on your continent, or anywhere. Nearby uses the spotter's heard grid, or the approximate country location when that grid is unknown.">Spotters
+        <select id="spot-dx-spotters" data-spot-filter="dx_spotters">
+          <option value="nearby">Nearby (within 1000 km)</option>
+          <option value="continent" selected>Same continent</option>
+          <option value="any">Any</option>
+        </select>
+      </label>
+      <label title="Mode from the spot comment, or from its frequency when the comment names none. Phone is SSB, FM, and AM.">Mode
+        <select id="spot-dx-mode" data-spot-filter="dx_mode">
+          <option value="all" selected>All</option>
+          <option value="CW">CW</option>
+          <option value="Digital">Digital</option>
+          <option value="Phone">Phone</option>
+        </select>
+      </label>
+      <label title="Show DX cluster spots from this time.">Last
+        <select id="spot-dx-window-min" data-spot-filter="dx_window_min">
+          <option value="5">5 min</option>
+          <option value="10">10 min</option>
+          <option value="15" selected>15 min</option>
+          <option value="30">30 min</option>
+        </select>
+      </label>
+      <label title="Hide dimmed removes spots with no recent sign of an open path. Open path only keeps spots with a confirmed open path.">Path
+        <select id="spot-dx-path" data-spot-filter="dx_path">
+          <option value="all" selected>All paths</option>
+          <option value="hide_dimmed">Hide dimmed</option>
+          <option value="open">Open path only</option>
+        </select>
+      </label>
+      <label title="Keep this many of the highest-ranked DX cluster spots. Skim and PSKR rows are not limited.">Max spots
+        <select id="spot-dx-max" data-spot-filter="dx_max">
+          <option value="25">25</option>
+          <option value="50" selected>50</option>
+          <option value="100">100</option>
+          <option value="0">All</option>
+        </select>
+      </label>
+      <button type="button" data-spot-reset="dx">Reset</button>
+      </div>
+    </details>
+    <span id="spot-filter-error" class="hint" role="alert" hidden></span>
+  </div>
   <table id="spot" hidden>
     <thead><tr id="spot-head"></tr></thead>
     <tbody id="spot-body"></tbody>

@@ -44,7 +44,8 @@ from collections.abc import Callable
 
 from wims.engine import scoring as S
 from wims.integrations.cluster.parse import parse_spot, valid_cluster_login
-from wims.integrations.cluster.psk import PskOpenings, hearings_from_decodes
+from wims.integrations.cluster.filters import FILTER_DEFAULTS, clean_filters
+from wims.integrations.cluster.psk import PskOpenings, evaluate, grid4, hearings_from_decodes
 from wims.integrations.cluster.skim import DEFAULT_SKIM_IDS, id_patterns, skim_line
 from wims.integrations.cluster.settings import (
     DEFAULT_TTL_S, MODE_FILTERS, allowed_bands, allowed_modes, known_nodes,
@@ -284,6 +285,7 @@ class ClusterService:
                 "enabled", "node", "host", "port", "bands", "modes",
                 "qsy_cost", "station_call", "cluster_login", "station_grid",
                 "psk_rank", "show_cluster", "show_skim", "show_psk", "skim_ids",
+                *FILTER_DEFAULTS,
             ):
                 if key in body:
                     merged[key] = body[key]
@@ -374,13 +376,13 @@ class ClusterService:
                 freq_hz=hit.freq_hz, grid=hit.grid, receiver=hit.receiver,
                 snr=hit.snr, now=now,
             )
-            self._book.prune(now, DEFAULT_TTL_S)
+            self._book.prune(now, DEFAULT_TTL_S, cluster_ttl=30 * 60)
 
     def add_native_skim(self, spot, now: float) -> None:
         """One native Skimmer Protocol v1 spot heard here. Receive only."""
         with self._lock:
             self._book.add_native_skim(spot, now)
-            self._book.prune(now, DEFAULT_TTL_S)
+            self._book.prune(now, DEFAULT_TTL_S, cluster_ttl=30 * 60)
 
     def ingest(self, line: str, now: float) -> bool:
         """Test helper. Parse one line into the book. No network."""
@@ -389,7 +391,7 @@ class ClusterService:
             return False
         with self._lock:
             self._book.add(spot, now)
-            self._book.prune(now, DEFAULT_TTL_S)
+            self._book.prune(now, DEFAULT_TTL_S, cluster_ttl=30 * 60)
             self.lines += 1
             self.saw_lines = True
             self.last_spot_at = now
@@ -403,7 +405,7 @@ class ClusterService:
                grid_check=None, grid_seen=None) -> dict:
         with self._lock:
             settings = dict(self._settings)
-            self._book.prune(now, DEFAULT_TTL_S)
+            self._book.prune(now, DEFAULT_TTL_S, cluster_ttl=30 * 60)
             groups = self._book.rows()
             phase = self.phase
             reason = self.reason
@@ -429,9 +431,14 @@ class ClusterService:
                 home = remembered_grid
         if home:
             our_grid = home
+        filters = clean_filters(settings)
+        psk_grid = filters["psk_grid"] or grid4(home)
+        psk_window = float(filters["psk_window_min"]) * 60
+        dx_window = float(filters["dx_window_min"]) * 60
         self._openings.configure(
-            grid=home,
+            grid=psk_grid,
             enabled=bool(settings.get("enabled")) and bool(settings.get("psk_rank")),
+            filters=filters,
         )
         allowed = allowed_bands(settings)
         modes = allowed_modes(settings)
@@ -448,6 +455,7 @@ class ClusterService:
             local = hearings_from_decodes(
                 list(decodes or []) + list(skim_decodes or []),
                 home_grid=home, now=now, grid_for=grid_for,
+                window_s=psk_window,
             )
 
         # Skim adds many local decodes. Hand each row only its own band's.
@@ -455,21 +463,34 @@ class ClusterService:
         for sample in local:
             local_by_band.setdefault(sample.band, []).append(sample)
 
+        psk_snap = self._openings.snapshot(now)
+        other_grid = bool(psk_grid and home and psk_grid != grid4(home))
+        home_samples = self._openings.home_paths(home, now) if other_grid else []
+
         def opening_for(band, az):
             if not settings.get("psk_rank"):
                 return None
+            local_here = local_by_band.get(band, [])
+            if other_grid:
+                # An override changes which PSKR rows are listed. Cluster
+                # paths are still judged from the station's own grid.
+                samples = home_samples + list(local_here)
+                known = bool(psk_snap["enabled"]) and bool(home_samples or local_here)
+                return evaluate(
+                    band=band, az=az, now=now, samples=samples,
+                    home_grid=home, window_s=psk_window, known=known,
+                )
             return self._openings.opening(
-                band=band, az=az, now=now, local=local_by_band.get(band, []),
+                band=band, az=az, now=now, local=local_here,
             )
 
-        psk_snap = self._openings.snapshot(now)
         show_psk = bool(settings.get("show_psk", True))
         if settings.get("psk_rank") and show_psk and home and psk_snap["known"]:
             # The same reports the poller already fetched (at most every
             # five minutes). Far stations become receive-only PSKR rows.
             groups = with_psk(
-                groups, psk_snap["reports"], home_grid=home, now=now,
-                window_s=min(float(DEFAULT_TTL_S), self._openings.window_s),
+                groups, psk_snap["reports"], home_grid=psk_grid, now=now,
+                window_s=psk_window,
                 grid_seen=grid_seen,
             )
         rows, drops = ([], {"spot_count": 0})
@@ -495,6 +516,8 @@ class ClusterService:
                 show_cluster=cluster_on and bool(settings.get("show_cluster", True)),
                 show_skim=bool(settings.get("show_skim", True)),
                 show_psk=show_psk,
+                filters=filters,
+                station_call=clean_station_call(settings.get("station_call")) or wanted,
             )
         spot_count = int(drops.get("spot_count") or 0)
         have_grid = bool((our_grid or "").strip())
@@ -514,7 +537,7 @@ class ClusterService:
             host=settings.get("host") or "", port=int(settings.get("port") or 0),
             callsign=login, qsy_cost=int(settings.get("qsy_cost") or 0),
             bands=None if allowed is None else sorted(allowed),
-            ttl_s=DEFAULT_TTL_S, drops=drops, weights=weights,
+            ttl_s=int(dx_window), drops=drops, weights=weights,
             last_spot_age=last_age, node_spoke=node_spoke, login_sent=login_sent,
             phase=phase,
             modes=None if modes is None else [
@@ -549,6 +572,10 @@ class ClusterService:
             "show_cluster": bool(settings.get("show_cluster", True)),
             "show_skim": bool(settings.get("show_skim", True)),
             "show_psk": show_psk,
+            **filters,
+            "psk_active_grid": psk_grid,
+            "psk_default_grid": grid4(home),
+            "cluster_count": sum(1 for row in rows if row.get("source") == "cluster"),
             "psk_count": sum(1 for row in rows if row.get("source") == "psk"),
             "band_summary": band_summary(rows, operations),
             "skim_ids": settings.get("skim_ids") or DEFAULT_SKIM_IDS,
@@ -732,7 +759,7 @@ class ClusterService:
                     for spot in spots:
                         self._book.add(spot, received)
                         self.lines += 1
-                    self._book.prune(received, DEFAULT_TTL_S)
+                    self._book.prune(received, DEFAULT_TTL_S, cluster_ttl=30 * 60)
                     self.saw_lines = True
                     self.last_spot_at = received
                     self.phase = "connected"
