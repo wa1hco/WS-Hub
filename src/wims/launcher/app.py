@@ -4615,6 +4615,36 @@ class LauncherApp:
         # Never show a python.exe console on Windows. N1MM agent is --no-gui;
         # status rows live in this launcher. Other roles log to Details.
         popen_kw.update(windows_hidden_popen_kwargs())
+        server_tail = None
+        server_log = None
+        if role.id in ("server", "solo"):
+            from wims.server.output import (
+                SERVER_LOG_ENV, ServerLogTail, open_server_log, server_log_path,
+            )
+            popen_kw["env"] = dict(popen_kw["env"])
+            # The site server outlives this window. Give it a file, never a
+            # pipe, so closing the launcher cannot stop its UDP listeners.
+            popen_kw["stdout"] = subprocess.DEVNULL
+            popen_kw["stderr"] = subprocess.STDOUT
+            popen_kw["stdin"] = subprocess.DEVNULL
+            popen_kw.pop("text", None)
+            popen_kw.pop("bufsize", None)
+            try:
+                log_path = server_log_path().absolute()
+                popen_kw["env"][SERVER_LOG_ENV] = str(log_path)
+                server_log = open_server_log(log_path)
+                server_tail = ServerLogTail(log_path)
+                popen_kw["stdout"] = server_log
+            except Exception as e:
+                self._append_log(
+                    f"Could not open the server log ({e}). "
+                    "The server will try again when it starts."
+                )
+                if not popen_kw["env"].get(SERVER_LOG_ENV):
+                    popen_kw["env"][SERVER_LOG_ENV] = str(
+                        Path.home() / ".local" / "state" / "wims" / "server.log")
+                if server_tail is None and popen_kw["env"].get(SERVER_LOG_ENV):
+                    server_tail = ServerLogTail(Path(popen_kw["env"][SERVER_LOG_ENV]))
         if role.id in ("log", "key", "n1mm_seat", "inhibit_home"):
             self._append_log(
                 f"{role.title} runs in this window (Broadcast / Log / KEY from seat options)."
@@ -4625,13 +4655,26 @@ class LauncherApp:
             self._append_log(f"ERROR: {e}")
             self._set_banner("err", "Could not start", str(e))
             return
+        finally:
+            if server_log is not None:
+                try:
+                    server_log.close()
+                except OSError:
+                    pass
         self._procs[role.id] = proc
         self._update_card_state(role.id)
         if sys.platform.startswith("win"):
             pid = proc.pid
             hide_console_windows_for_pids([pid])
             self.root.after(400, lambda p=pid: hide_console_windows_for_pids([p]))
-        threading.Thread(target=self._reader, args=(role.id, proc), daemon=True).start()
+        if server_tail is not None:
+            threading.Thread(
+                target=self._server_log_reader,
+                args=(role.id, proc, server_tail),
+                daemon=True,
+            ).start()
+        else:
+            threading.Thread(target=self._reader, args=(role.id, proc), daemon=True).start()
 
         if role.id == "inhibit_home":
             dev = (os.environ.get("WIMS_KEY_DEVICE") or "").strip()
@@ -4685,6 +4728,21 @@ class LauncherApp:
                     )
 
             threading.Thread(target=_open_srv, daemon=True).start()
+
+    def _server_log_reader(self, role_id: str, proc: subprocess.Popen, tail) -> None:
+        """Show new server log lines in Details until the server exits."""
+        try:
+            while True:
+                exited = proc.poll() is not None
+                for line in tail.read_lines(final=exited):
+                    self.root.after(0, self._append_log, line)
+                if exited:
+                    break
+                time.sleep(0.25)
+            self.root.after(0, self._on_proc_exit, role_id, proc.poll())
+        except Exception:
+            # This window may have closed. The server keeps writing its file.
+            return
 
     def _reader(self, role_id: str, proc: subprocess.Popen) -> None:
         assert proc.stdout is not None

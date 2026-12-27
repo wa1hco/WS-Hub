@@ -628,6 +628,25 @@ class ClusterService:
                 pass
 
     def _run(self) -> None:
+        errors = 0
+        while not self._stop.is_set():
+            try:
+                self._run_inner()
+                return
+            except Exception as exc:  # noqa: BLE001 — keep the cluster worker alive
+                errors += 1
+                try:
+                    self._close_socket()
+                except Exception:
+                    pass
+                if errors <= 5 or errors % 100 == 0:
+                    from wims.server.output import listener_log
+                    listener_log(
+                        f"cluster: worker error #{errors}: {type(exc).__name__}; retrying")
+                if self._stop.wait(2.0):
+                    return
+
+    def _run_inner(self) -> None:
         backoff = 0.0
         while not self._stop.is_set():
             settings = self.settings()
