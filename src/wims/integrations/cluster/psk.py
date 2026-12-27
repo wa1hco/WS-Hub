@@ -40,7 +40,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Iterable
 
 from wims.core.bands import band_label
@@ -48,7 +48,8 @@ from wims.engine.geo import bearing, grid_to_latlon
 
 QUERY_URL = "https://retrieve.pskreporter.info/query"
 MIN_POLL_S = 5 * 60
-WINDOW_S = 30 * 60
+WINDOW_S = 15 * 60
+MAX_WINDOW_S = 60 * 60
 # A path "toward" a bearing includes reports within this half-width.
 SECTOR_HALF_DEG = 45.0
 RPT_LIMIT = 2000
@@ -518,11 +519,21 @@ class PskOpenings:
         self._last_attempt: float | None = None
         self._error = ""
         self._fetch_count = 0
+        self._fetched_grid = ""
+        self._filters: dict | None = None
+        self._history: list[Report] = []
+        self._revision = 0
+        self._cache_key = None
+        self._cache_value = None
+        self._path_cache: dict = {}
 
-    def configure(self, *, grid: str, enabled: bool) -> None:
+    def configure(self, *, grid: str, enabled: bool, filters: dict | None = None) -> None:
         with self._lock:
             self._grid = grid4(grid)
             self._enabled = bool(enabled) and bool(self._grid)
+            if filters is not None:
+                self._filters = dict(filters)
+                self.window_s = float(int(filters.get("psk_window_min", 15)) * 60)
         self._wake.set()
 
     def start(self) -> None:
@@ -561,10 +572,47 @@ class PskOpenings:
             error = self._error
             grid = self._grid
             enabled = self._enabled
+            filters = dict(self._filters) if self._filters is not None else None
+            fetched_grid = self._fetched_grid
+            history = list(self._history)
+            window_s = self.window_s
         known = updated is not None
         # A map older than two windows is no longer evidence of a closing.
-        if known and now - (updated or 0) > self.window_s * 2:
+        if known and now - (updated or 0) > max(window_s, WINDOW_S if filters is not None else 0) * 2:
             known = False
+        if filters is not None:
+            from wims.integrations.cluster.filters import filter_psk
+
+            # opening() asks for a snapshot for every cluster row. Reuse the
+            # filtered result for the same instant and the same settings.
+            with self._lock:
+                revision = self._revision
+            key = (revision, now, grid, window_s, tuple(sorted(
+                (k, str(v)) for k, v in filters.items())))
+            with self._lock:
+                cached = self._cache_value if self._cache_key == key else None
+            if cached is not None:
+                reports, samples, known = cached
+                reports = list(reports)
+                samples = list(samples)
+            else:
+                if fetched_grid and fetched_grid != grid:
+                    # The previous poll asked about another square. Its sender
+                    # and receiver flags do not describe this one; locators do.
+                    history = [
+                        replace(r, sender_in_home=_in_home(r.sender_grid, grid),
+                                receiver_in_home=_in_home(r.receiver_grid, grid))
+                        for r in history
+                    ]
+                    known = False
+                reports = filter_psk(history, filters, grid=grid, now=now)
+                samples = self._paths(history, grid, now, window_s, revision)
+                if not known and fetched_grid != grid and updated is not None:
+                    # Some cached reports may already touch the new square.
+                    known = bool(reports)
+                with self._lock:
+                    self._cache_key = key
+                    self._cache_value = (list(reports), list(samples), known)
         return {
             "enabled": enabled,
             "grid": grid,
@@ -579,6 +627,40 @@ class PskOpenings:
                 updated_at=updated, now=now, error=error,
             ),
         }
+
+    def _paths(self, reports, grid: str, now: float, window_s: float,
+               revision: int) -> list[PathSample]:
+        # Reuse bearings between snapshots; only the age check changes.
+        cache_id = (revision, grid)
+        with self._lock:
+            cached = self._path_cache.get(cache_id)
+        if cached is None:
+            cached = []
+            for r in reports:
+                sample = path_from_report(r, grid, now=r.ts, window_s=MAX_WINDOW_S)
+                if sample is not None:
+                    cached.append(sample)
+            with self._lock:
+                if len(self._path_cache) >= 4 or any(k[0] != revision for k in self._path_cache):
+                    self._path_cache.clear()
+                self._path_cache[cache_id] = cached
+        return [x for x in cached if now - x.ts <= window_s and x.ts - now <= 60]
+
+    def home_paths(self, home: str, now: float) -> list[PathSample]:
+        # Cached reports that show paths from the station's own grid.
+        square = grid4(home)
+        with self._lock:
+            history = list(self._history)
+            fetched = self._fetched_grid
+            revision = self._revision
+            window_s = self.window_s
+        if fetched != square:
+            history = [
+                replace(r, sender_in_home=_in_home(r.sender_grid, square),
+                        receiver_in_home=_in_home(r.receiver_grid, square))
+                for r in history
+            ]
+        return self._paths(history, square, now, window_s, revision)
 
     def opening(self, *, band: str, az: float | None, now: float,
                 local: Iterable[PathSample] | None = None) -> Opening:
@@ -607,9 +689,10 @@ class PskOpenings:
             if last is not None and (now - last) < self.min_poll_s:
                 return False
             grid = self._grid
+            window_s = self.window_s
             self._last_attempt = now
             self._fetch_count += 1
-        url = query_url(grid, window_s=int(self.window_s), contact=self.contact)
+        url = query_url(grid, window_s=int(window_s), contact=self.contact)
         status, body, error = self._fetch(url)
         reports: list[Report] = []
         if status == 200 and body:
@@ -623,12 +706,25 @@ class PskOpenings:
         if not error:
             for report in reports:
                 sample = path_from_report(
-                    report, grid, now=now, window_s=self.window_s,
+                    report, grid, now=now, window_s=window_s,
                 )
                 if sample is not None:
                     samples.append(sample)
         with self._lock:
             if not error:
+                # Keep earlier polls for up to an hour so widening the time
+                # filter can reuse reports already downloaded. No extra poll.
+                if self._fetched_grid == grid:
+                    seen = set(reports)
+                    older = [
+                        r for r in self._history
+                        if r not in seen and now - r.ts <= MAX_WINDOW_S
+                    ]
+                    self._history = (list(reports) + older)[: RPT_LIMIT * 4]
+                else:
+                    self._history = list(reports)
+                self._fetched_grid = grid
+                self._revision += 1
                 self._reports = reports
                 self._samples = samples
                 self._updated_at = now

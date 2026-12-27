@@ -220,8 +220,15 @@ class SpotBook:
             else:
                 del self._rows[key]
 
-    def prune(self, now: float, ttl: float = DEFAULT_TTL_S) -> None:
-        dead = [key for key, row in self._rows.items() if now - row.last_seen > ttl]
+    def prune(self, now: float, ttl: float = DEFAULT_TTL_S,
+              cluster_ttl: float | None = None) -> None:
+        dead = []
+        for key, row in self._rows.items():
+            keep = ttl
+            if cluster_ttl is not None and row.spotters:
+                keep = max(ttl, cluster_ttl)
+            if now - row.last_seen > keep:
+                dead.append(key)
         for key in dead:
             del self._rows[key]
 
@@ -556,6 +563,7 @@ def status_detail(*, host: str, port: int, callsign: str, qsy_cost: int,
             ("range", "out of range"),
             ("worked", "already worked"),
             ("no_station_grid", "station grid unknown"),
+            ("dx_filter", "DX Cluster filter"),
         )
         for key, label in labels:
             n = int(drops.get(key) or 0)
@@ -609,6 +617,8 @@ def build_list(
     show_cluster: bool = True,
     show_skim: bool = True,
     show_psk: bool = True,
+    filters: dict | None = None,
+    station_call: str = "",
 ) -> tuple[list[dict], dict]:
     """Rows for the Spotted list, and counts of why others were left off.
 
@@ -635,21 +645,40 @@ def build_list(
     rows: list[dict] = []
     drops = {"no_grid": 0, "range": 0, "worked": 0, "no_station_grid": 0, "spot_count": 0}
     home = (our_grid or "").strip().upper() or None
+    psk_ttl = ttl_s
+    dx_ttl = ttl_s
+    region = None
+    if filters is not None:
+        from wims.integrations.cluster.filters import SpotterRegion, cluster_mode_group
+
+        psk_ttl = float(filters["psk_window_min"]) * 60
+        dx_ttl = float(filters["dx_window_min"]) * 60
+        region = SpotterRegion(
+            home=home, station_call=station_call,
+            spotter_grid=spotter_grid, entity_latlon=entity_latlon,
+        )
+        drops["dx_filter"] = 0
     for group in groups:
         age = now - group.last_seen
-        if age > ttl_s or age < -5:
+        if age > max(ttl_s, psk_ttl, dx_ttl) or age < -5:
             continue
         if allowed is not None and group.band not in allowed:
             continue
         heard_here = bool(group.skimmers) and (now - group.skim_seen) <= ttl_s
-        heard_psk = bool(group.psk_near) and (now - group.psk_seen) <= ttl_s
+        heard_psk = bool(group.psk_near) and (now - group.psk_seen) <= psk_ttl
+        cluster_spotters = group.spotters
+        if filters is not None:
+            cluster_spotters = {
+                name: ts for name, ts in group.spotters.items()
+                if now - ts <= dx_ttl
+            }
         as_psk = False
         if heard_here and show_skim:
             as_skim = True
         elif heard_psk and show_psk:
             as_skim = False
             as_psk = True
-        elif group.spotters and show_cluster:
+        elif cluster_spotters and show_cluster:
             as_skim = False
         else:
             continue
@@ -657,8 +686,8 @@ def build_list(
             age = max(0.0, now - group.skim_seen)
         elif as_psk:
             age = max(0.0, now - group.psk_seen)
-        elif group.spotters:
-            age = max(0.0, now - max(group.spotters.values()))
+        elif cluster_spotters:
+            age = max(0.0, now - max(cluster_spotters.values()))
         row_mode = (group.psk_mode or group.mode) if as_psk else group.mode
         # A cluster line with no mode in its comment, off the watering
         # holes, is labeled "data". When PSK Reporter has the same call on
@@ -673,6 +702,17 @@ def build_list(
             continue
         row_freq = (group.psk_freq_hz or group.freq_hz) if as_psk else group.freq_hz
         drops["spot_count"] += 1
+        if filters is not None and not as_skim and not as_psk:
+            wanted_mode = filters["dx_mode"]
+            if wanted_mode != "all" and cluster_mode_group(
+                    row_mode, row_freq, group.band) != wanted_mode:
+                drops["dx_filter"] += 1
+                continue
+            wanted_region = filters["dx_spotters"]
+            if wanted_region != "any" and region is not None and not any(
+                    region.matches(name, wanted_region) for name in cluster_spotters):
+                drops["dx_filter"] += 1
+                continue
         grid = (group.grid or "").strip().upper() or None
         remembered: dict = {}
         if grid is None and grid_for is not None:
@@ -808,6 +848,12 @@ def build_list(
                     open_reason = getattr(found, "reason", "") or ""
                     psk_count = int(getattr(found, "psk_count", 0) or 0)
                     local_count = int(getattr(found, "local_count", 0) or 0)
+        if filters is not None and not as_skim and not as_psk:
+            path_filter = filters["dx_path"]
+            if (path_filter == "hide_dimmed" and open_path is False) or (
+                    path_filter == "open" and open_path is not True):
+                drops["dx_filter"] += 1
+                continue
         skim_reason = ""
         if as_skim:
             snr = group.skim_snr
@@ -970,6 +1016,19 @@ def build_list(
         row["age_s"],
         row["call"],
     ))
+    if filters is not None and filters["dx_max"]:
+        # Keep the highest-ranked cluster rows. Skim and PSKR are untouched.
+        limit = int(filters["dx_max"])
+        kept = []
+        count = 0
+        for row in rows:
+            if row["source"] == "cluster":
+                count += 1
+                if count > limit:
+                    drops["dx_filter"] += 1
+                    continue
+            kept.append(row)
+        rows = kept
     return rows, drops
 
 

@@ -3615,6 +3615,131 @@ function spotSyncSourceChecks(c) {
   }
 }
 
+const SPOT_FILTER_DEFAULTS = {
+  psk_direction:"both", psk_window_min:15, psk_mode:"all", psk_min_snr:null, psk_grid:"",
+  dx_spotters:"continent", dx_mode:"all", dx_window_min:15, dx_path:"all", dx_max:50,
+};
+let _spotFiltersWired = false;
+let _spotFilterQueue = Promise.resolve();
+let _spotFilterPending = 0;
+
+function spotFilterValue(key, value) {
+  if (key === "psk_grid") return String(value || "").trim().toUpperCase();
+  if (key === "psk_min_snr") return value === "" ? null : Number(value);
+  if (key === "psk_window_min" || key === "dx_window_min" || key === "dx_max") return Number(value);
+  return value;
+}
+
+function spotFilterError(message) {
+  const el = $("spot-filter-error");
+  if (!el) return;
+  el.textContent = message || "";
+  el.hidden = !message;
+}
+
+function spotSaveFilters(body) {
+  spotFilterError("");
+  _spotFilterPending += 1;
+  _spotFilterQueue = _spotFilterQueue.then(async () => {
+    try {
+      const res = await fetch("/api/cluster", {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify(body),
+      });
+      const result = await res.json();
+      if (!res.ok || !result.ok) {
+        spotFilterError(result.message || "Could not save the filter. Try again.");
+      }
+    } catch (e) {
+      spotFilterError("Could not save the filter. Check the connection to WS Hub and try again.");
+    } finally {
+      _spotFilterPending -= 1;
+    }
+  });
+  return _spotFilterQueue;
+}
+
+function spotSyncFilters(c) {
+  const wrap = $("spot-filters");
+  if (!wrap) return;
+  const controls = [...wrap.querySelectorAll("[data-spot-filter]")];
+  if (!_spotFiltersWired) {
+    _spotFiltersWired = true;
+    for (const el of controls) {
+      el.addEventListener("change", () => {
+        const key = el.dataset.spotFilter;
+        const value = spotFilterValue(key, el.value);
+        if (key === "psk_grid" && value && !/^[A-R]{2}[0-9]{2}$/.test(value)) {
+          spotFilterError("PSK Reporter grid must be a 4-character square such as FN41. Leave it blank to use the station grid from Setup.");
+          el.value = (_spotData && _spotData.psk_grid) || "";
+          return;
+        }
+        if (key === "psk_grid") el.value = value;
+        spotSaveFilters({[key]:value});
+      });
+      if (el.dataset.spotFilter === "psk_grid") {
+        el.addEventListener("keydown", e => {
+          if (e.key === "Enter") el.blur();
+        });
+      }
+    }
+    for (const button of wrap.querySelectorAll("[data-spot-reset]")) {
+      button.addEventListener("click", () => {
+        const prefix = button.dataset.spotReset + "_";
+        const body = {};
+        for (const key of Object.keys(SPOT_FILTER_DEFAULTS)) {
+          if (key.startsWith(prefix)) body[key] = SPOT_FILTER_DEFAULTS[key];
+        }
+        for (const el of controls) {
+          const key = el.dataset.spotFilter;
+          if (key in body) el.value = body[key] == null ? "" : String(body[key]);
+        }
+        spotSaveFilters(body);
+      });
+    }
+  }
+  if (!c || c.psk_window_min == null) return;
+  if (!_spotFilterPending) {
+    for (const el of controls) {
+      const key = el.dataset.spotFilter;
+      if (!(key in c) || document.activeElement === el) continue;
+      const value = c[key] == null ? "" : String(c[key]);
+      if (el.value !== value) el.value = value;
+    }
+  }
+  const grid = $("spot-psk-grid");
+  if (grid) grid.placeholder = c.psk_default_grid || "Setup grid";
+
+  const label = (key) => {
+    const el = controls.find(item => item.dataset.spotFilter === key);
+    if (!el || !el.options) return "";
+    const value = c[key] == null ? "" : String(c[key]);
+    const option = [...el.options].find(item => item.value === value);
+    return option ? option.textContent : value;
+  };
+  const psk = [
+    c.psk_active_grid || c.psk_default_grid || "",
+    label("psk_direction"),
+    "last " + c.psk_window_min + " min",
+  ];
+  if (c.psk_mode && c.psk_mode !== "all") psk.push(c.psk_mode);
+  if (c.psk_min_snr != null) psk.push("SNR ≥ " + c.psk_min_snr + " dB");
+  const dx = [
+    label("dx_spotters"),
+    "last " + c.dx_window_min + " min",
+  ];
+  if (c.dx_mode && c.dx_mode !== "all") dx.push(c.dx_mode);
+  if (c.dx_path && c.dx_path !== "all") dx.push(label("dx_path"));
+  if (c.dx_max) dx.push("max " + c.dx_max);
+  const ps = $("spot-psk-filter-summary");
+  const ds = $("spot-dx-filter-summary");
+  const ptext = "· " + psk.filter(Boolean).join(" · ");
+  const dtext = "· " + dx.filter(Boolean).join(" · ");
+  if (ps && ps.textContent !== ptext) ps.textContent = ptext;
+  if (ds && ds.textContent !== dtext) ds.textContent = dtext;
+}
+
 function spotSyncModeChecks(c) {
   const wrap = $("spot-modes");
   if (!wrap) return;
@@ -3694,6 +3819,7 @@ function renderSpotted(c, force) {
   const skimLine = $("spot-skim-line");
   if (skimLine) skimLine.textContent = c.skim_line || "";
   spotSyncSourceChecks(c);
+  spotSyncFilters(c);
   spotSyncColChecks();
   spotBandLine(c);
   const note = $("spot-note");

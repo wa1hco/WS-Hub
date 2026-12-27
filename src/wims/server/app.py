@@ -2532,6 +2532,11 @@ class LiveFleet:
         """POST /api/cluster. Saved beside the Goal. No flag and no env var."""
         if not isinstance(body, dict):
             return {"ok": False, "error": "invalid_body"}
+        from wims.integrations.cluster.filters import clean_filters, filter_error
+
+        bad_filter = filter_error(body)
+        if bad_filter is not None:
+            return bad_filter
         if "station_call" in body:
             raw = str(body.get("station_call") or "").strip()
             if raw and not _login_call(raw):
@@ -2613,6 +2618,7 @@ class LiveFleet:
             "show_skim": bool(saved.get("show_skim", True)),
             "show_psk": bool(saved.get("show_psk", True)),
             "skim_ids": saved.get("skim_ids") or "",
+            **clean_filters(saved),
         }
 
     def select_spot(self, body: dict) -> dict:

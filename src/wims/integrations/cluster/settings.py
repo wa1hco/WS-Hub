@@ -43,6 +43,7 @@ from pathlib import Path
 
 from wims.core.bands import BAND_ORDER
 from wims.integrations.cluster.parse import valid_cluster_login, valid_login_call
+from wims.integrations.cluster.filters import FILTER_DEFAULTS, clean_filters
 from wims.integrations.cluster.psk import clean_grid
 from wims.integrations.cluster.skim import DEFAULT_SKIM_IDS, clean_skim_ids
 
@@ -103,6 +104,7 @@ def default_settings() -> dict:
         # psk_rank already runs; it adds no requests.
         "show_psk": True,
         "skim_ids": DEFAULT_SKIM_IDS,
+        **FILTER_DEFAULTS,
     }
 
 
@@ -329,6 +331,7 @@ def sanitize(data: dict | None) -> dict:
         out["show_psk"] = bool(raw.get("show_psk"))
     if "skim_ids" in raw:
         out["skim_ids"] = clean_skim_ids(raw.get("skim_ids"))
+    out.update(clean_filters(raw))
     return out
 
 

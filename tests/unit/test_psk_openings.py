@@ -36,7 +36,7 @@ def test_query_url_uses_grid_filter_and_contact():
     assert "modify=grid" in url
     assert "rronly=1" in url
     assert "noactive=1" in url
-    assert "flowStartSeconds=-1800" in url
+    assert "flowStartSeconds=-900" in url
     assert "rptlimit=" in url
     assert "appcontact=wa1hco" in url
     # Only one callsign-like parameter, per their docs.
@@ -99,7 +99,7 @@ def test_opening_is_toward_the_dx_bearing_on_that_band():
         assert closed.likely is False
         assert closed.reason.startswith("No FN41 reports toward")
         assert "10m" in closed.reason
-        assert "30 min" in closed.reason
+        assert "15 min" in closed.reason
     open_20 = evaluate(band="20m", az=az_dl, now=NOW, samples=samples, home_grid=HOME)
     assert open_20.likely is True
     assert "20m" in open_20.reason
