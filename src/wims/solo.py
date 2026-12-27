@@ -48,9 +48,11 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wims.server import app as server  # noqa: E402
+from wims.server.output import with_server_output  # noqa: E402
 from wims.launcher.app import open_wims_url  # noqa: E402
 
 
+@with_server_output
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="python -m wims.solo",

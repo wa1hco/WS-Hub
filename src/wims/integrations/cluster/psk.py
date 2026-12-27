@@ -734,9 +734,21 @@ class PskOpenings:
         return True
 
     def _run(self) -> None:
+        errors = 0
         while not self._stop.is_set():
-            self.maybe_fetch()
+            try:
+                self.maybe_fetch()
+            except Exception as exc:  # noqa: BLE001 — keep polling after an error
+                errors += 1
+                if errors <= 5 or errors % 100 == 0:
+                    from wims.server.output import listener_log
+                    listener_log(
+                        f"PSKReporter: worker error #{errors}: {type(exc).__name__}; retrying")
             # Wake early on configure, but still honor the 5-minute floor
             # inside maybe_fetch.
-            self._wake.wait(timeout=min(30.0, max(1.0, self.min_poll_s / 2)))
-            self._wake.clear()
+            try:
+                self._wake.wait(timeout=min(30.0, max(1.0, self.min_poll_s / 2)))
+                self._wake.clear()
+            except Exception:
+                if self._stop.wait(1.0):
+                    return

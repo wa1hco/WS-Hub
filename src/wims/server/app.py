@@ -56,6 +56,7 @@ if __package__ in (None, ""):
 
 from wims.udp import messages as M  # noqa: E402
 from wims.udp.sink import open_socket  # noqa: E402
+from wims.server.output import listener_log, with_server_output  # noqa: E402
 from wims.discovery.fleet import FleetTracker  # noqa: E402
 from wims.interlock.arbiter import OverlapDetector, TxArbiter  # noqa: E402
 from wims.udp.controller import RouteError, TxController, v4_unicast_dest  # noqa: E402
@@ -303,6 +304,12 @@ class LiveFleet:
         self._ingest_generation: int = 0
         self._ingest_thread: threading.Thread | None = None
         self._ingest_watchdog_stop = threading.Event()
+        self._ingest_watchdog_thread: threading.Thread | None = None
+        self._ingest_sockets: tuple | None = None
+        self.ingest_last_error: str = ""
+        self._ingest_watchdog_heartbeat: float = 0.0
+        self._ingest_watchdog_timeout: float = 8.0
+        self._ingest_stall_s: float = 8.0
         self._last_n1mm: float | None = None       # last datagram on the N1MM port
         self._last_qso: dict | None = None         # last QSO folded into the log copy
         self._seed: dict | None = None             # seed meta (count, source, contest…)
@@ -3163,7 +3170,48 @@ class LiveFleet:
             return result
 
 
+def _socket_closed(sock) -> bool:
+    """True only for a socket that is definitely closed."""
+    try:
+        fileno = getattr(sock, "fileno", None)
+        return bool(fileno is not None and fileno() < 0)
+    except Exception:
+        return True
+
+
+def _record_ingest_error(live, where: str, exc: BaseException) -> None:
+    try:
+        live.ingest_errors += 1
+        try:
+            detail = repr(exc)
+        except Exception:
+            detail = type(exc).__name__
+        live.ingest_last_error = f"{where}: {detail}"[:300]
+        if live.ingest_errors <= 5 or live.ingest_errors % 100 == 0:
+            listener_log(f"ingest: {where} error #{live.ingest_errors}: {detail}")
+    except Exception:
+        pass
+
+
 def ingest_loop(
+    live: LiveFleet,
+    wsjt_socks: list,
+    s_n1mm: socket.socket | None,
+    gt_bridge: GridTrackerBridge | None = None,
+    *,
+    generation: int = 0,
+):
+    """Run ingest until superseded, surviving unexpected loop errors."""
+    while generation == live._ingest_generation:
+        try:
+            _ingest_loop(live, wsjt_socks, s_n1mm, gt_bridge, generation=generation)
+            return
+        except Exception as e:  # noqa: BLE001
+            _record_ingest_error(live, "loop", e)
+            time.sleep(0.1)
+
+
+def _ingest_loop(
     live: LiveFleet,
     wsjt_socks: list,
     s_n1mm: socket.socket | None,
@@ -3195,14 +3243,29 @@ def ingest_loop(
         live.ingest_heartbeat_mono = time.monotonic()
         try:
             ready, _, _ = select.select(socks, [], [], 1.0)
-        except (OSError, ValueError):
-            # Socket closed during shutdown/restart.
-            break
+        except Exception as e:  # noqa: BLE001 — transient select failure
+            if generation != live._ingest_generation:
+                return
+            _record_ingest_error(live, "select", e)
+            # A closed socket must not stop the other listeners.
+            remaining = [sock for sock in socks if not _socket_closed(sock)]
+            if not remaining:
+                return
+            socks = remaining
+            time.sleep(0.1)
+            continue
         now = time.time()
         for s in ready:
+            if generation != live._ingest_generation:
+                return
             try:
                 data, addr = s.recvfrom(65535)
-            except OSError:
+            except (BlockingIOError, InterruptedError, socket.timeout):
+                continue
+            except Exception as e:  # noqa: BLE001 — transient receive failure
+                _record_ingest_error(live, "receive", e)
+                if not isinstance(e, ConnectionResetError):
+                    time.sleep(0.01)
                 continue
             try:
                 if gt_sock is not None and s is gt_sock:
@@ -3232,13 +3295,7 @@ def ingest_loop(
                 else:
                     live.observe_n1mm(data.decode("utf-8", "replace"), now, addr[0])
             except Exception as e:  # noqa: BLE001 — never kill ingest on one datagram
-                live.ingest_errors += 1
-                if live.ingest_errors <= 5 or live.ingest_errors % 100 == 0:
-                    print(
-                        f"ingest: datagram error #{live.ingest_errors}: {e!r}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                _record_ingest_error(live, "datagram", e)
 
 
 def start_ingest(
@@ -3264,6 +3321,7 @@ def start_ingest(
         daemon=True,
     )
     live._ingest_thread = th
+    live._ingest_sockets = (wsjt_socks, s_n1mm, gt_bridge)
     th.start()
     return th
 
@@ -3305,12 +3363,78 @@ def _rebind_wsjt_socks(old_socks: list, host: str, group: str) -> tuple[list, li
         try:
             ns = open_socket(host, port, group)
         except OSError as e:
-            print(f"ingest: rebind :{port} failed ({e})", file=sys.stderr, flush=True)
+            listener_log(f"ingest: rebind :{port} failed ({e})")
             new.append(s)
             continue
         new.append(ns)
         to_close.append(s)
     return new, to_close
+
+
+def _ingest_health(live) -> dict:
+    """Listener liveness for /healthz. Never raises and never takes fleet locks."""
+    try:
+        now = time.monotonic()
+        th = getattr(live, "_ingest_thread", None)
+        wd = getattr(live, "_ingest_watchdog_thread", None)
+        hb = float(getattr(live, "ingest_heartbeat_mono", 0.0) or 0.0)
+        age = max(0.0, now - hb) if hb > 0.0 else None
+        stall_s = float(getattr(live, "_ingest_stall_s", 8.0) or 8.0)
+        thread_alive = bool(th is not None and th.is_alive())
+        closed = 0
+        sockets = getattr(live, "_ingest_sockets", None)
+        if sockets is not None:
+            wsjt, n1mm, _gt = sockets
+            if not isinstance(wsjt, (list, tuple)):
+                wsjt = [wsjt]
+            closed = sum(
+                1 for sock in list(wsjt) + [n1mm]
+                if sock is not None and _socket_closed(sock)
+            )
+        alive = bool(thread_alive and age is not None and age <= stall_s and not closed)
+
+        wd_hb = float(getattr(live, "_ingest_watchdog_heartbeat", 0.0) or 0.0)
+        wd_timeout = float(getattr(live, "_ingest_watchdog_timeout", 8.0) or 8.0)
+        watchdog_alive = bool(
+            wd is not None and wd.is_alive()
+            and (wd_hb <= 0.0 or now - wd_hb <= wd_timeout)
+        )
+        if th is None and wd is None:
+            status = "not_started"
+        elif not thread_alive:
+            status = "stopped"
+        elif age is None or age > stall_s:
+            status = "stalled"
+        elif closed:
+            status = "socket_closed"
+        elif wd is not None and not watchdog_alive:
+            status = "watchdog_stopped"
+        else:
+            status = "ok"
+        last_error = str(getattr(live, "ingest_last_error", "") or "")
+        # Older discovery clients read only the first 4096 bytes of /healthz.
+        last_error = last_error.encode("ascii", "replace").decode("ascii")[:120]
+        return {
+            "alive": alive,
+            "status": status,
+            "watchdog_alive": watchdog_alive,
+            "heartbeat_age_s": round(age, 2) if age is not None else None,
+            "errors": int(getattr(live, "ingest_errors", 0) or 0),
+            "restarts": int(getattr(live, "ingest_restarts", 0) or 0),
+            "last_error": last_error,
+            "closed_sockets": closed,
+        }
+    except Exception as exc:
+        return {
+            "alive": False,
+            "status": "unknown",
+            "watchdog_alive": False,
+            "heartbeat_age_s": None,
+            "errors": 0,
+            "restarts": 0,
+            "last_error": type(exc).__name__,
+            "closed_sockets": 0,
+        }
 
 
 def start_ingest_watchdog(
@@ -3346,6 +3470,57 @@ def start_ingest_watchdog(
         last_rebind = 0.0
         logged_stall = False
         n1mm_holder = [s_n1mm]
+        bindings: dict = {}
+
+        def _remember(sock) -> None:
+            if sock is None:
+                return
+            try:
+                addr = sock.getsockname()
+                bindings[id(sock)] = (sock, str(addr[0]), int(addr[1]))
+            except Exception:
+                pass
+
+        def _recover_closed_sockets() -> bool:
+            """Reopen receive sockets that closed, using their original ports."""
+            changed = False
+            current = [sock for sock in list(wsjt_socks) + [n1mm_holder[0]]
+                       if sock is not None]
+            keep = {id(sock) for sock in current}
+            for key in list(bindings):
+                if key not in keep:
+                    bindings.pop(key, None)
+            for sock in current:
+                if not _socket_closed(sock):
+                    _remember(sock)
+
+            def reopen(sock, multicast):
+                saved = bindings.get(id(sock))
+                if saved is None or saved[0] is not sock:
+                    return None
+                bind_host = host if multicast else saved[1]
+                try:
+                    return open_socket(bind_host, saved[2], multicast)
+                except Exception as e:
+                    _record_ingest_error(live, "reopen", e)
+                    return None
+
+            if group:
+                for i, sock in enumerate(list(wsjt_socks)):
+                    if sock is not None and _socket_closed(sock):
+                        new_sock = reopen(sock, group)
+                        if new_sock is not None:
+                            wsjt_socks[i] = new_sock
+                            _remember(new_sock)
+                            changed = True
+            old_n1mm = n1mm_holder[0]
+            if old_n1mm is not None and _socket_closed(old_n1mm):
+                new_sock = reopen(old_n1mm, n1mm_group)
+                if new_sock is not None:
+                    n1mm_holder[0] = new_sock
+                    _remember(new_sock)
+                    changed = True
+            return changed
 
         def do_rejoin(*, announce: bool = False) -> None:
             nonlocal last_rejoin
@@ -3355,83 +3530,93 @@ def start_ingest_watchdog(
             last_rejoin = time.monotonic()
             live.ingest_mcast_rejoins += 1
             if announce:
-                print(
-                    f"ingest: refreshed IGMP join on {n} socket(s) "
-                    f"(rejoin #{live.ingest_mcast_rejoins})",
-                    file=sys.stderr, flush=True,
-                )
+                listener_log(f"ingest: refreshed IGMP join on {n} socket(s) "
+                    f"(rejoin #{live.ingest_mcast_rejoins})")
+
+        try:
+            live._ingest_stall_s = stall_s
+            live._ingest_watchdog_timeout = max(8.0, stall_s, period_s * 4.0)
+            live._ingest_watchdog_heartbeat = time.monotonic()
+        except Exception as e:  # noqa: BLE001 — defaults remain; keep watching
+            listener_log(f"ingest: watchdog startup error: {type(e).__name__}")
+        try:
+            for initial in list(wsjt_socks) + [s_n1mm]:
+                _remember(initial)
+        except Exception:
+            pass
 
         while not live._ingest_watchdog_stop.wait(period_s):
-            now = time.monotonic()
-            age = now - (live.ingest_heartbeat_mono or 0.0)
-            th = live._ingest_thread
-            dead = th is not None and not th.is_alive()
-            stalled = live.ingest_heartbeat_mono > 0.0 and age > stall_s
-            if dead or stalled:
-                live.ingest_restarts += 1
-                why = "thread dead" if dead else f"heartbeat stalled {age:.1f}s"
-                print(
-                    f"ingest: {why} — restarting ingest (restart #{live.ingest_restarts})",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                try:
-                    start_ingest(live, wsjt_socks, n1mm_holder[0], gt_bridge)
-                except Exception as e:  # noqa: BLE001
-                    print(f"ingest: restart failed: {e!r}", file=sys.stderr, flush=True)
-
-            last_wsjt = live.ingest_last_wsjt_mono
-            silent_s = (now - last_wsjt) if last_wsjt > 0.0 else None
-            silent = silent_s is not None and silent_s >= traffic_stall_s
-            if silent and not logged_stall:
-                print(
-                    f"ingest: no WSJT UDP for {silent_s:.0f}s — "
-                    "multicast membership may have dropped; refreshing join",
-                    file=sys.stderr, flush=True,
-                )
-                logged_stall = True
-            elif not silent and logged_stall:
-                print("ingest: WSJT multicast restored", file=sys.stderr, flush=True)
-                logged_stall = False
-
-            if group:
-                if silent and (now - last_rejoin) >= min(rejoin_s, 8.0):
+            try:
+                now = time.monotonic()
+                live._ingest_watchdog_heartbeat = now
+                recovered = _recover_closed_sockets()
+                age = now - (live.ingest_heartbeat_mono or 0.0)
+                th = live._ingest_thread
+                dead = th is not None and not th.is_alive()
+                stalled = live.ingest_heartbeat_mono > 0.0 and age > stall_s
+                if dead or stalled or recovered:
+                    live.ingest_restarts += 1
+                    if recovered:
+                        why = "closed UDP socket reopened"
+                    else:
+                        why = "thread dead" if dead else f"heartbeat stalled {age:.1f}s"
+                    # Recover first: diagnostic output must never prevent recovery.
                     try:
-                        do_rejoin(announce=True)
-                    except Exception as e:  # noqa: BLE001
-                        print(f"ingest: rejoin failed: {e!r}", file=sys.stderr, flush=True)
-                elif (now - last_rejoin) >= rejoin_s:
-                    try:
-                        do_rejoin(announce=False)
-                    except Exception as e:  # noqa: BLE001
-                        print(f"ingest: rejoin failed: {e!r}", file=sys.stderr, flush=True)
-
-                # Rebind only after we had traffic, rejoined, and still silent.
-                if (silent
-                        and last_rejoin > last_wsjt
-                        and (now - last_rejoin) >= rebind_s
-                        and (now - last_rebind) >= rebind_s):
-                    live.ingest_socket_rebinds += 1
-                    print(
-                        f"ingest: still silent after rejoin — rebinding UDP sockets "
-                        f"(rebind #{live.ingest_socket_rebinds})",
-                        file=sys.stderr, flush=True,
-                    )
-                    try:
-                        new, old = _rebind_wsjt_socks(wsjt_socks, host, group)
-                        wsjt_socks[:] = new
                         start_ingest(live, wsjt_socks, n1mm_holder[0], gt_bridge)
-                        last_rebind = time.monotonic()
-                        last_rejoin = last_rebind
-                        for s in old:
-                            try:
-                                s.close()
-                            except OSError:
-                                pass
                     except Exception as e:  # noqa: BLE001
-                        print(f"ingest: rebind failed: {e!r}", file=sys.stderr, flush=True)
+                        listener_log(f"ingest: restart failed: {e!r}")
+                    listener_log(f"ingest: {why} — restarting ingest (restart #{live.ingest_restarts})")
+
+                last_wsjt = live.ingest_last_wsjt_mono
+                silent_s = (now - last_wsjt) if last_wsjt > 0.0 else None
+                silent = silent_s is not None and silent_s >= traffic_stall_s
+                if silent and not logged_stall:
+                    listener_log(f"ingest: no WSJT UDP for {silent_s:.0f}s — "
+                        "multicast membership may have dropped; refreshing join")
+                    logged_stall = True
+                elif not silent and logged_stall:
+                    listener_log("ingest: WSJT multicast restored")
+                    logged_stall = False
+
+                if group:
+                    if silent and (now - last_rejoin) >= min(rejoin_s, 8.0):
+                        try:
+                            do_rejoin(announce=True)
+                        except Exception as e:  # noqa: BLE001
+                            listener_log(f"ingest: rejoin failed: {e!r}")
+                    elif (now - last_rejoin) >= rejoin_s:
+                        try:
+                            do_rejoin(announce=False)
+                        except Exception as e:  # noqa: BLE001
+                            listener_log(f"ingest: rejoin failed: {e!r}")
+
+                    # Rebind only after we had traffic, rejoined, and still silent.
+                    if (silent
+                            and last_rejoin > last_wsjt
+                            and (now - last_rejoin) >= rebind_s
+                            and (now - last_rebind) >= rebind_s):
+                        live.ingest_socket_rebinds += 1
+                        listener_log(f"ingest: still silent after rejoin — rebinding UDP sockets "
+                            f"(rebind #{live.ingest_socket_rebinds})")
+                        try:
+                            new, old = _rebind_wsjt_socks(wsjt_socks, host, group)
+                            wsjt_socks[:] = new
+                            start_ingest(live, wsjt_socks, n1mm_holder[0], gt_bridge)
+                            last_rebind = time.monotonic()
+                            last_rejoin = last_rebind
+                            for s in old:
+                                try:
+                                    s.close()
+                                except OSError:
+                                    pass
+                        except Exception as e:  # noqa: BLE001
+                            listener_log(f"ingest: rebind failed: {e!r}")
+            except Exception as e:  # noqa: BLE001 — watchdog must keep running
+                listener_log(f"ingest: watchdog error: {type(e).__name__}")
+
 
     w = threading.Thread(target=_watch, name="wims-ingest-watchdog", daemon=True)
+    live._ingest_watchdog_thread = w
     w.start()
     return w
 
@@ -3511,6 +3696,14 @@ def make_handler(live: LiveFleet, refresh: float):
                     # launcher can tell "found by address only" apart.
                     "presence": _presence_summary(getattr(live, "_presence", None)),
                 }
+                ingest = _ingest_health(live)
+                body["ingest"] = ingest
+                # Keep HTTP 200 and "ok" for existing discovery clients: a
+                # degraded server is still the running site server and must
+                # not be mistaken for an absent one. "healthy" reports ingest.
+                healthy = ingest["status"] in ("ok", "not_started")
+                body["healthy"] = healthy
+                body["status"] = "ok" if healthy else "degraded"
                 self._send_json(200, body)
             elif path == "/events":
                 self._stream_events()
@@ -3996,6 +4189,7 @@ def _presence_summary(announcer) -> dict:
         "two_servers": list(st.get("two_servers") or []),
     }
 
+@with_server_output
 def main() -> None:
     try:
         from wims.launcher.process_replace import hide_own_console_if_redirected
@@ -4363,7 +4557,7 @@ def main() -> None:
             group=args.presence_group,
             port=args.presence_port,
             on_conflict=_on_conflict,
-            on_log=lambda text: print(f"  {text}", file=sys.stderr, flush=True),
+            on_log=lambda text: listener_log(f"  {text}"),
         )
         live._presence = announcer
         announcer.start()

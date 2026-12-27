@@ -527,11 +527,35 @@ class AnnouncerTests(unittest.TestCase):
 
     def test_unexpected_error_is_logged_not_silent(self):
         ann, logs = self._announcer()
-        with mock.patch.object(P, "open_listen_socket", side_effect=OSError("no")), \
-             mock.patch.object(P, "build_beacon", side_effect=RuntimeError("boom")):
-            self._run_briefly(ann, 0.3)
-        self.assertIn("boom", ann.stopped_error)
-        self.assertTrue(any("stopped announcing" in line for line in logs))
+        real_build = P.build_beacon
+        real_wait = ann._stop.wait
+        calls = []
+        errors = []
+
+        def build(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            errors.append(ann.stopped_error)
+            return real_build(*args, **kwargs)
+
+        def send(*args, **kwargs):
+            ann._stop.set()
+            return 1
+
+        with mock.patch.object(P.random, "uniform", return_value=0.0), \
+             mock.patch.object(P, "open_listen_socket", side_effect=OSError("no")), \
+             mock.patch.object(P, "build_beacon", side_effect=build), \
+             mock.patch.object(P, "send_beacon_all", side_effect=send), \
+             mock.patch.object(ann._stop, "wait",
+                               side_effect=lambda timeout=None: real_wait(0)):
+            ann._run()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("boom", errors[0])
+        self.assertIsNone(ann.stopped_error)
+        self.assertTrue(any("stopped announcing" in line and "Retrying" in line
+                            for line in logs))
 
     def test_listen_socket_shares_the_port(self):
         """A seat agent searching on 8788 must not lock the server out."""

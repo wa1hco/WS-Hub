@@ -1201,14 +1201,22 @@ class PresenceAnnouncer:
             self._thread.join(timeout=2.0)
 
     def _run(self) -> None:
-        try:
-            self._run_inner()
-        except Exception as exc:  # never die silently
-            self.stopped_error = f"{type(exc).__name__}: {exc}"
-            self._say(
-                f"Site server stopped announcing itself on UDP {self.port} "
-                f"({self.stopped_error}). Other PCs can still find it by address."
-            )
+        errors = 0
+        while not self._stop.is_set():
+            try:
+                self._run_inner()
+                return  # stopped or deliberately demoted
+            except Exception as exc:  # never die silently; reopen and retry
+                errors += 1
+                self.stopped_error = f"{type(exc).__name__}: {exc}"
+                if errors <= 5 or errors % 100 == 0:
+                    self._say(
+                        f"Site server stopped announcing itself on UDP {self.port} "
+                        f"({self.stopped_error}). Retrying. "
+                        "Other PCs can still find it by address."
+                    )
+                if self._stop.wait(1.0):
+                    return
 
     def _open_listen(self):
         """Listen socket, or None (recorded and logged) when the port is taken."""
@@ -1349,11 +1357,21 @@ class PresenceAnnouncer:
         lan_ip = _primary_lan_ip(self.iface)
         lan_ips = list_lan_ipv4s() or [lan_ip]
         listen = self._open_listen()
+        next_listen_retry = time.monotonic() + 10.0
         try:
             while not self._stop.is_set():
+                if listen is None and time.monotonic() >= next_listen_retry:
+                    next_listen_retry = time.monotonic() + 10.0
+                    try:
+                        listen = open_listen_socket(self.iface, self.group, self.port)
+                    except Exception as e:
+                        self.listen_error = str(e) or type(e).__name__
+                    else:
+                        self.listen_error = None
                 if self._handle_peers(self._read_peers(listen)):
                     break
                 self._send_once(lan_ip, lan_ips)
+                self.stopped_error = None
                 end = time.time() + self.interval_s
                 while not self._stop.is_set() and time.time() < end:
                     time.sleep(0.05)

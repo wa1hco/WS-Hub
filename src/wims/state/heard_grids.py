@@ -664,7 +664,11 @@ class HeardGrids:
     def _timer_fired(self) -> None:
         with self._lock:
             self._timer = None
-        self.flush()
+        try:
+            self.flush()
+        except Exception as exc:  # noqa: BLE001
+            from wims.server.output import listener_log
+            listener_log(f"heard grids: save failed ({type(exc).__name__})")
 
     def pending(self) -> bool:
         """True when a hearing has not been written to the file yet."""
