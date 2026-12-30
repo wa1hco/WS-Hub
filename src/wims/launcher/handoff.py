@@ -17,7 +17,10 @@ from __future__ import annotations
 
 import os
 import secrets
+import shutil
 import socket
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -32,6 +35,7 @@ _HANDSHAKE_WAIT_S = 8.0
 RAISE_POLL_MS = 150
 _TOPMOST_MS = 200
 _CMD = "raise"
+_ACTIVATE_TIMEOUT_S = 0.75
 
 
 class _Ticket:
@@ -326,6 +330,192 @@ def service_raise_requests(root) -> int:
     return len(tickets)
 
 
+def _window_id(value, *, hexadecimal: bool = False) -> int | None:
+    try:
+        if isinstance(value, str):
+            text = value.strip()
+            number = int(text, 16 if hexadecimal else 10)
+        elif isinstance(value, int) and not isinstance(value, bool):
+            number = value
+        else:
+            return None
+        return number if 0 < number <= 0xFFFFFFFF else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _managed_x11_window(window_id: int, display_name: str | None = None) -> int | None:
+    """Find the window-manager client containing this Tk window.
+
+    Tk puts its inner window inside a wrapper. The window manager may then
+    put that wrapper inside a decorative frame. Only the wrapper is listed
+    in _NET_CLIENT_LIST; wm_frame() usually names the decorative frame.
+    """
+    import ctypes as c
+
+    x = c.CDLL("libX11.so.6")
+    pointer = c.c_void_p
+    window = c.c_ulong
+
+    def bind(name, restype, args):
+        fn = getattr(x, name)
+        fn.restype = restype
+        fn.argtypes = args
+        return fn
+
+    open_display = bind("XOpenDisplay", pointer, [c.c_char_p])
+    close_display = bind("XCloseDisplay", c.c_int, [pointer])
+    query = bind(
+        "XQueryTree", c.c_int,
+        [pointer, window, c.POINTER(window), c.POINTER(window),
+         c.POINTER(c.POINTER(window)), c.POINTER(c.c_uint)],
+    )
+    intern = bind("XInternAtom", window, [pointer, c.c_char_p, c.c_int])
+    getprop = bind(
+        "XGetWindowProperty", c.c_int,
+        [pointer, window, window, c.c_long, c.c_long, c.c_int, window,
+         c.POINTER(window), c.POINTER(c.c_int), c.POINTER(window),
+         c.POINTER(window), c.POINTER(pointer)],
+    )
+    free = bind("XFree", c.c_int, [pointer])
+    sync = bind("XSync", c.c_int, [pointer, c.c_int])
+    handler_type = c.CFUNCTYPE(c.c_int, pointer, pointer)
+    set_handler = bind("XSetErrorHandler", pointer, [pointer])
+
+    display = open_display(display_name.encode("utf-8") if display_name else None)
+    if not display:
+        return None
+    # A window can disappear while the launcher is closing. Do not let an
+    # X protocol error terminate the launcher.
+    handler = handler_type(lambda _display, _event: 0)
+    previous = set_handler(c.cast(handler, pointer))
+    try:
+        current = window_id
+        chain: list[int] = []
+        root_id = 0
+        for _ in range(20):
+            root, parent = window(), window()
+            children = c.POINTER(window)()
+            count = c.c_uint()
+            ok = query(
+                display, current, c.byref(root), c.byref(parent),
+                c.byref(children), c.byref(count),
+            )
+            if children:
+                free(c.cast(children, pointer))
+            if not ok:
+                break
+            chain.append(current)
+            root_id = root.value
+            if not parent.value or parent.value == root.value:
+                break
+            current = parent.value
+        if not root_id:
+            return None
+        for name in (b"_NET_CLIENT_LIST", b"_WIN_CLIENT_LIST"):
+            atom = intern(display, name, 1)
+            if not atom:
+                continue
+            typ, count, after = window(), window(), window()
+            fmt, data = c.c_int(), pointer()
+            try:
+                status = getprop(
+                    display, root_id, atom, 0, 65536, 0, 0,
+                    c.byref(typ), c.byref(fmt), c.byref(count),
+                    c.byref(after), c.byref(data),
+                )
+                if status == 0 and data.value and fmt.value == 32:
+                    items = c.cast(data, c.POINTER(window))
+                    clients = {items[i] for i in range(count.value)}
+                    for item in chain:
+                        if item in clients:
+                            return item
+            finally:
+                if data.value:
+                    free(data)
+        return None
+    finally:
+        sync(display, 0)
+        set_handler(previous)
+        close_display(display)
+
+
+def _activate_linux_window(root) -> bool:
+    """Ask the Linux window manager to activate the launcher. Never raises."""
+    try:
+        if not sys.platform.startswith("linux"):
+            return False
+        frame = inner = None
+        try:
+            frame = _window_id(root.wm_frame(), hexadecimal=True)
+        except Exception:
+            pass
+        try:
+            inner = _window_id(root.winfo_id())
+        except Exception:
+            pass
+        fallback = frame or inner
+        if fallback is None:
+            return False
+
+        display_name = None
+        try:
+            screen = root.winfo_screen()
+            if isinstance(screen, str) and screen:
+                display_name = screen
+        except Exception:
+            pass
+        display_name = display_name or os.environ.get("DISPLAY")
+        if not display_name:
+            return False
+
+        wmctrl = shutil.which("wmctrl")
+        xdotool = shutil.which("xdotool")
+        if not wmctrl and not xdotool:
+            return False
+
+        managed = None
+        try:
+            managed = _managed_x11_window(inner or fallback, display_name)
+        except Exception:
+            pass
+        candidates = [managed] if managed else [fallback]
+        if not managed and inner and inner not in candidates:
+            candidates.append(inner)
+        env = dict(os.environ)
+        env["DISPLAY"] = display_name
+        deadline = time.monotonic() + 2 * _ACTIVATE_TIMEOUT_S
+        for window_id in candidates:
+            commands: list[list[str]] = []
+            if wmctrl:
+                commands.append([wmctrl, "-i", "-a", f"0x{window_id:x}"])
+            if xdotool:
+                commands.append([xdotool, "windowactivate", str(window_id)])
+            for command in commands:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                try:
+                    result = subprocess.run(
+                        command,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=min(_ACTIVATE_TIMEOUT_S, remaining),
+                        check=False,
+                        env=env,
+                    )
+                    # wmctrl can return zero without finding the window.
+                    # Only a resolved client confirms that the ID is correct.
+                    if result.returncode == 0 and managed:
+                        return True
+                except Exception:
+                    continue
+        return False
+    except Exception:
+        return False
+
+
 def present_launcher_window(root, *, topmost_ms: int = _TOPMOST_MS) -> None:
     """Un-minimize, raise, and focus. Topmost is only a brief toggle."""
     root.deiconify()
@@ -337,6 +527,7 @@ def present_launcher_window(root, *, topmost_ms: int = _TOPMOST_MS) -> None:
     try:
         root.attributes("-topmost", True)
     except Exception:
+        _activate_linux_window(root)
         return
     update = getattr(root, "update_idletasks", None)
     if callable(update):
@@ -344,6 +535,8 @@ def present_launcher_window(root, *, topmost_ms: int = _TOPMOST_MS) -> None:
             update()
         except Exception:
             pass
+
+    activation = {"done": True}
 
     def _drop_topmost() -> None:
         try:
@@ -358,11 +551,14 @@ def present_launcher_window(root, *, topmost_ms: int = _TOPMOST_MS) -> None:
             root.focus_force()
         except Exception:
             pass
+        if not activation["done"]:
+            _activate_linux_window(root)
 
     try:
         root.after(max(0, int(topmost_ms)), _drop_topmost)
     except Exception:
         _drop_topmost()
+    activation["done"] = _activate_linux_window(root)
 
 
 def _read_endpoint() -> tuple[int, str] | None:
