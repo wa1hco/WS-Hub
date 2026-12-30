@@ -3465,12 +3465,26 @@ def start_ingest_watchdog(
     not up yet) is not a stall.
     """
 
+    # Capture ports before the thread starts. A socket closed immediately
+    # after this function returns can no longer report its original port.
+    initial_bindings: dict = {}
+    try:
+        for initial in list(wsjt_socks) + [s_n1mm]:
+            if initial is not None:
+                try:
+                    addr = initial.getsockname()
+                    initial_bindings[id(initial)] = (initial, str(addr[0]), int(addr[1]))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
     def _watch() -> None:
         last_rejoin = 0.0
         last_rebind = 0.0
         logged_stall = False
         n1mm_holder = [s_n1mm]
-        bindings: dict = {}
+        bindings: dict = dict(initial_bindings)
 
         def _remember(sock) -> None:
             if sock is None:

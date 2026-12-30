@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -580,6 +581,60 @@ class ListenerTests(unittest.TestCase):
                     return received.wait(0.05)
                 self.assertTrue(wait_for(send))
             self.stop_live()
+
+    def test_watchdog_remembers_ports_before_thread_starts(self):
+        live = self.live
+        wsjt = self.udp()
+        n1mm = self.udp()
+        ports = [wsjt.getsockname()[1], n1mm.getsockname()[1]]
+        socks = [wsjt]
+        reopened = {}
+        ready = threading.Event()
+        real_start = threading.Thread.start
+
+        def reopen(host, port, group):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.bind(("127.0.0.1", port))
+            except BaseException:
+                s.close()
+                raise
+            self.addCleanup(self.close_socket, s)
+            reopened[port] = s
+            return s
+
+        def delayed_start(thread):
+            if thread.name == "wims-ingest-watchdog":
+                real_run = thread.run
+
+                def run():
+                    ready.wait(3)
+                    real_run()
+
+                thread.run = run
+            return real_start(thread)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(server, "open_socket", side_effect=reopen))
+            stack.enter_context(mock.patch.object(server, "listener_log"))
+            try:
+                server.start_ingest(live, socks, n1mm)
+                with mock.patch.object(threading.Thread, "start", delayed_start):
+                    server.start_ingest_watchdog(
+                        live, socks, n1mm, period_s=0.02, rejoin_s=999,
+                        group="239.255.13.37", host="127.0.0.1")
+                wsjt.close()
+                n1mm.close()
+                ready.set()
+                self.assertTrue(wait_for(
+                    lambda: len(reopened) == 2
+                    and live._ingest_sockets[1] is reopened.get(ports[1])
+                    and server._ingest_health(live)["alive"]))
+                self.assertIs(socks[0], reopened[ports[0]])
+                self.assertEqual([reopened[p].getsockname()[1] for p in ports], ports)
+            finally:
+                ready.set()
+                self.stop_live()
 
 
 class BackgroundLoopTests(TempDirTest):
