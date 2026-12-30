@@ -819,7 +819,7 @@ def linux_desktop_entry_text() -> str:
         f"{icon_line}\n"
         "Terminal=false\n"
         "Categories=HamRadio;Network;\n"
-        "StartupNotify=true\n"
+        "StartupNotify=false\n"
         f"StartupWMClass={WM_CLASS_LAUNCHER}\n"
     )
 
@@ -1059,7 +1059,7 @@ def refresh_linux_desktop_entries() -> Path | None:
 
     After an in-app update the window restarts under the new code. If the
     Desktop or app-menu icon already starts this folder but is missing
-    StartupWMClass (or other current fields), it is rewritten. Does not
+    StartupWMClass or StartupNotify=false, it is rewritten. Does not
     create a first icon on a PC that never added one. Never raises.
     """
     if not sys.platform.startswith("linux"):
@@ -1084,7 +1084,8 @@ def refresh_linux_desktop_entries() -> Path | None:
             if not _linux_entry_is_this_tree(text):
                 continue
             found_ours = True
-            if want not in text:
+            lines = [line.strip() for line in text.splitlines()]
+            if want not in text or "StartupNotify=false" not in lines:
                 stale = True
         if found_ours and stale:
             return write_linux_desktop_shortcut()

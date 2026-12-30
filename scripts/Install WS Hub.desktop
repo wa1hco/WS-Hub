@@ -11,4 +11,4 @@ Exec=/bin/sh -c "f=\\$1; case \\$f in file://localhost/*) f=/\\${f#file://localh
 Icon=system-software-install
 Terminal=false
 Categories=Utility;
-StartupNotify=true
+StartupNotify=false
